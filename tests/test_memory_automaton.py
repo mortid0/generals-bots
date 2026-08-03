@@ -120,14 +120,49 @@ def test_actor_feature_entrypoints_require_wire_frames():
         assert frame_arg.annotation.id == "WireFrame"
 
     # Parse executable structure instead of grepping text: comments and prose
-    # may discuss GameState, but actor code must neither import nor reference it.
+    # may discuss these boundaries, but actor code must neither reference
+    # GameState nor depend on either training-only critic module.
     violations = []
+    critic_modules = {"training.critic", "training.critic_features"}
+    critic_names = {"critic", "critic_features"}
     for module in (F, P, N):
         tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
+            if isinstance(node, ast.Import):
+                if any(
+                    alias.name in critic_modules
+                    or any(
+                        alias.name.startswith(f"{name}.")
+                        for name in critic_modules
+                    )
+                    for alias in node.names
+                ):
+                    violations.append(
+                        (module.__name__, node.lineno, "critic import")
+                    )
+            elif isinstance(node, ast.ImportFrom):
                 if any(alias.name == "GameState" for alias in node.names):
                     violations.append((module.__name__, node.lineno, "import"))
+                imported_critic_module = (
+                    node.module in critic_modules
+                    or (
+                        node.level > 0
+                        and node.module in critic_names
+                    )
+                )
+                imported_critic_name = (
+                    (
+                        node.module == "training"
+                        or (node.level > 0 and node.module is None)
+                    )
+                    and any(
+                        alias.name in critic_names for alias in node.names
+                    )
+                )
+                if imported_critic_module or imported_critic_name:
+                    violations.append(
+                        (module.__name__, node.lineno, "critic import")
+                    )
             elif isinstance(node, ast.Name) and node.id == "GameState":
                 violations.append((module.__name__, node.lineno, "name"))
             elif isinstance(node, ast.Attribute) and node.attr == "GameState":

@@ -26,7 +26,7 @@ exported.
 | 1 | Wire and memory automaton | 0 | complete; recorded 2026-08-02 |
 | 2 | Features, actions, legality, D4 | 1 | complete; recorded 2026-08-03 |
 | 3 | Dense CNN actor | 2 | complete; recorded 2026-08-03 |
-| 4 | Asymmetric critic | 2 | not started |
+| 4 | Asymmetric critic | 2 | complete; recorded 2026-08-03 |
 | 5 | Batched rollout collector | 1–4 | not started |
 | 6 | PPO learner/checkpoints | 5 | not started |
 | 7 | Opening curriculum/PBRS | 6 | not started |
@@ -632,7 +632,39 @@ actor or exported feature fixture.
 
 - The critic trains on synthetic trajectories and reduces value loss below a
   fog-only critic baseline.
-- An interface-level test prevents passing `GameState` to the actor.
+- An interface-level test prevents passing `GameState` or importing critic
+  modules on the actor side.
+
+### Completion record — 2026-08-03
+
+The contract and full evidence are recorded in `docs/stage4.md`. Stage 4 adds
+the separate, training-only `training.critic_features` `GameState` adapter and
+critic network. Critic input ABI 1 provides 31 planes, 16 scalars, and both
+players' memories, with perspective, terminal win/loss/draw, and truncation
+validity semantics pinned. Atomic `ObservedMemories` bundles bind both
+memories to source-frame turns and reject or NaN-poison state/memory
+misalignment. The critic input, model, and initialization versions are all 1;
+model 1 has independent full-game and opening heads, 221,506 parameters, and a
+direct 43x43 receptive field. Batched `CriticInputs` now have an explicit D4
+path that never transforms scalar ABI rows. All actor ABIs and the Stage 3
+golden fixture remain unchanged.
+
+The paired RTX 3090 fit used seed 20260803 and 400 Adam steps. Privileged raw
+MSE fell from `1.00121891` to `0.00000000`, while fog-only raw MSE went from
+`1.00027132` to `1.00000000`, for a final ratio of `0.00000000`. This is a
+constructed, 16-point in-sample identifiability smoke test, not evidence of
+realistic-state capacity or held-out generalization.
+
+The same-run batch-1,024 RTX 3090 diagnostic measured two-seat actor inference
+at 42.641 ms, critic inference at 29.153 ms (0.6837x actor time), and fused
+critic features plus inference at 32.370 ms (0.7591x actor time). Stage 5 must
+remeasure this marginal cost inside the complete collector.
+
+Verification passed the unchanged Stage 3 golden SHA-256
+`83954fa7118183288f9db716c3e596c4933c267ebb14fb44d0231fc5c969165f`,
+`make test-stage4` (63 tests in 44.32s), `make test-focused` (194 tests in
+82.78s), and `make test` (282 tests in 113.75s); `git diff --check` was clean.
+All Stage 4 exit gates pass.
 
 ---
 
@@ -691,6 +723,12 @@ actor inference at 41.82 ms (93.4%), and `env.step` at 0.29 ms (0.7%). Actor
 time was 15.8x feature time. The current planning baseline is therefore
 actor-bound; the earlier feature-only result remains useful component context,
 not the end-to-end bottleneck.
+
+The Stage 4 batch-1,024 same-run diagnostic measured two-seat critic inference
+at 68.4% of actor time and fused privileged feature construction plus critic
+inference at 75.9%. This is an isolated marginal-cost baseline, not a predicted
+collector rate. Stage 5 must report critic inference separately and remeasure
+the combined actor/critic workload inside the rollout scan.
 
 `DISTANCE_HORIZON = 42` is frozen by the feature ABI. Stage 5 must report its
 cost separately and must not silently shorten the horizon to meet a throughput

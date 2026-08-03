@@ -193,18 +193,20 @@ def transform_spatial_tree(tree, s: int):
     """Apply symmetry s to spatial leaves while leaving wire scalars fixed.
 
     Works on WireFrame (grids move, scalars don't), MemoryState (all leaves
-    move), and ActorInputs (planes/build/active move, move-mask directions
-    also permute, scalars don't), including these types nested anywhere in
-    other pytrees. Wire scalars may themselves have two or more batch axes,
-    so dimensionality alone cannot identify spatial fields.
+    move), ActorInputs (planes/build/active move, move-mask directions also
+    permute, scalars don't), and CriticInputs (planes/active move, scalars
+    don't), including these types nested anywhere in other pytrees. Typed
+    scalars may themselves have two or more batch axes, so dimensionality
+    alone cannot identify spatial fields.
     """
     _validate_symmetry(s)
 
     # Local import keeps the low-level wire/memory symmetry module safe from
     # import cycles if feature construction itself imports a D4 helper.
+    from training.critic import CriticInputs
     from training.features import ActorInputs
 
-    typed_leaves = (WireFrame, MemoryState, ActorInputs)
+    typed_leaves = (WireFrame, MemoryState, ActorInputs, CriticInputs)
 
     def transform_node(node):
         if isinstance(node, WireFrame):
@@ -221,6 +223,12 @@ def transform_spatial_tree(tree, s: int):
                 scalars=node.scalars,
                 move_mask8=transform_move_channels(node.move_mask8, s),
                 build_mask=transform_plane(node.build_mask, s),
+                active=transform_plane(node.active, s),
+            )
+        if isinstance(node, CriticInputs):
+            return node._replace(
+                planes=transform_plane(node.planes, s),
+                scalars=node.scalars,
                 active=transform_plane(node.active, s),
             )
         return (
