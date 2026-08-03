@@ -23,7 +23,7 @@ exported.
 | Stage | Scope | Dependency | Current status |
 |---|---|---|---|
 | 0 | Environments, constraints, baselines | none | complete; recorded 2026-08-02 |
-| 1 | Wire and memory automaton | 0 | JAX candidate exists; 17 focused tests pass |
+| 1 | Wire and memory automaton | 0 | complete; recorded 2026-08-02 |
 | 2 | Features, actions, legality, D4 | 1 | JAX candidate exists; ABI fixes pending |
 | 3 | Dense CNN actor | 2 | JAX candidate exists; pre-freeze fixes pending |
 | 4 | Asymmetric critic | 2 | not started |
@@ -333,6 +333,63 @@ deployment.
   `competition/protocol.py` for multi-turn random trajectories.
 - No training feature code accepts `GameState` where a `WireFrame` should be
   required.
+
+
+### Completion record — 2026-08-02
+
+Stage 1 is complete. The frozen contract, replay grammar, C++ consumer rules,
+and command-level evidence are recorded in `docs/stage1.md`.
+
+- `WireFrame` and `MemoryState` are frozen independently at
+  `WIRE_ABI_VERSION = 1` and `MEMORY_ABI_VERSION = 1`. Later checkpoints,
+  continuation artifacts, and exports must store and exactly validate both.
+- Continuations use a typed post-observation `ContinuationSnapshot`; its wire
+  and memory ABI versions are static pytree metadata, and `resume` fails
+  closed on either mismatch without observing the stored frame twice. Snapshot
+  equality and hashing use object identity, making snapshots safe cache keys
+  and static JAX arguments without comparing array payloads.
+- Added the canonical, integer-only
+  `tests/goldens/stage1_memory_v1.txt` fixture and
+  `scripts/stage1_golden.py` generation/check command. The strict parser and
+  replayer reject invalid codes, ranges, shapes, dtypes, ABI headers, and
+  non-contiguous steps. The recorded fixture SHA-256 is
+  `56460b4cd36bc56fc0d0b1d9057baafd7648b3156937238c745448e5a7465f52`.
+- The replay scenarios cover visible and fogged frame-zero mountains, an
+  ordinary-fog hidden general, plain-to-fogged-castle discovery, castle
+  capture, nonzero stale owner/army preservation, enemy-general re-fogging,
+  auto-reset, and typed continuation resume. A fifth scenario records 43
+  exact-size 18x21 frames from an untouched generated competition opening,
+  driven through public `GeneralsEnv.step` with a singleton pool. A real
+  frontier capture refogs exactly three cells and produces 15 consecutive age
+  increments. Its realistic `known_castles` and `enemy_general` remain false;
+  compact scenarios alone freeze those discovery transitions, so Stage 11 must
+  add a competition-sized contact-phase parity trajectory.
+- Reset masks must exactly match every batch axis before the two spatial axes.
+  D4 transforms dispatch field-aware `WireFrame` and `MemoryState` leaves
+  even when nested in collector dicts or tuples, so multi-axis wire scalars are
+  never rotated as spatial grids.
+- The protocol oracle covers both seats, all six cell-type codes, multi-turn
+  randomized trajectories, rectangular and 18x21 boards, plus generated
+  competition frame-zero maps across sizes and seeds. The generated property
+  uses the public reset pool and pins `initial_mountains == state.mountains`,
+  including synthetic training padding; Stage 2 must mask that padding using
+  real grid dimensions because deployment receives an exact-size unpadded
+  board.
+- Castle birth under fog is exercised through a real `build_castles`
+  transition. The production frame-zero path avoids a Python/device
+  synchronization; explicit JAX debug checks retain eager mid-game rejection.
+  Invalid reset-mask shapes, malformed golden values, and ABI dtype drift are
+  rejected. Actor boundary tests inspect executable structure across features,
+  policy, and network code.
+- `make stage1-golden` passed; `make test-stage1` passed 36 tests in 21.65s,
+  `make test-focused` passed 55 tests in 40.26s, and the full suite passed 143
+  tests in 69.43s. Stage 1 has no throughput benchmark gate, so no performance
+  number is reported.
+
+This freezes the wire and memory semantics that the existing feature/network
+candidate consumes. It does not freeze the Stage 2 channel, scalar, action, or
+legality ABI and does not implement any later-stage training or C++ inference
+work.
 
 ---
 
@@ -821,6 +878,9 @@ competition/agents/my_bot_cpp/
 - Require identical final actions outside declared near-tie tolerance.
 - Compare tactical overrides exactly.
 - Test 18x18 through 21x21 rectangles and all D4 transforms.
+- Before parity acceptance, add a competition-sized contact-phase trajectory
+  that makes both `known_castles` and `enemy_general` nonzero; Stage 1's
+  realistic aging trajectory deliberately does not cover those discoveries.
 
 ### Performance tests
 

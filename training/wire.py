@@ -25,6 +25,11 @@ OWNER_NEUTRAL = 0
 OWNER_ME = 1
 OWNER_OPP = 2
 
+# Increment only when the deployed wire representation changes. Stage 6
+# checkpoints and Stage 11 exports must carry this value so incompatible
+# actors fail closed instead of silently interpreting a different contract.
+WIRE_ABI_VERSION = 1
+
 
 class WireFrame(NamedTuple):
     """One per-turn frame as the wire protocol defines it.

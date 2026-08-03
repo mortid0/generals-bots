@@ -12,6 +12,9 @@ symmetry wrap these in lax.switch over the 8 branches.
 import jax
 import jax.numpy as jnp
 
+from training.memory import MemoryState
+from training.wire import WireFrame
+
 NUM_SYMS = 8
 
 # Direction codes, matching the engine: 0=up 1=down 2=left 3=right.
@@ -66,13 +69,30 @@ def transformed_dims(s: int, H: int, W: int) -> tuple[int, int]:
 
 
 def transform_spatial_tree(tree, s: int):
-    """Apply symmetry s to every (…, H, W) leaf of a pytree; scalars pass.
+    """Apply symmetry s to spatial leaves while leaving wire scalars fixed.
 
     Works on WireFrame (grids move, scalars don't) and MemoryState (all
-    leaves move) alike.
+    leaves move), including either type nested anywhere in dicts, tuples, or
+    other pytrees. Wire scalars may themselves have two or more batch axes,
+    so dimensionality alone cannot identify spatial fields.
     """
+    def transform_node(node):
+        if isinstance(node, WireFrame):
+            return node._replace(
+                type_grid=transform_plane(node.type_grid, s),
+                owner_grid=transform_plane(node.owner_grid, s),
+                army_grid=transform_plane(node.army_grid, s),
+            )
+        if isinstance(node, MemoryState):
+            return jax.tree.map(lambda x: transform_plane(x, s), node)
+        return (
+            transform_plane(node, s) if getattr(node, "ndim", 0) >= 2 else node
+        )
+
     return jax.tree.map(
-        lambda x: transform_plane(x, s) if getattr(x, "ndim", 0) >= 2 else x, tree
+        transform_node,
+        tree,
+        is_leaf=lambda node: isinstance(node, (WireFrame, MemoryState)),
     )
 
 
