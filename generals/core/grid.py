@@ -1,3 +1,4 @@
+import math
 from functools import partial
 
 import jax
@@ -224,15 +225,20 @@ def generate_grid(
     gumbel_noise = jnp.where(playable.reshape(-1),
                              jax.random.gumbel(keys[8], shape=(num_tiles,)), -jnp.inf)
 
-    # Get indices for mountains (use static max and mask extras)
-    max_mountains = num_tiles // 4  # Upper bound for static shape
-    _, mountain_indices = jax.lax.top_k(gumbel_noise, max_mountains)
+    # Get indices for mountains (use a static capacity and mask extras). The
+    # configured upper density can exceed 25%, so num_tiles // 4 is not a valid
+    # capacity: it silently clipped competition's 0.26 ceiling to 0.25.
+    max_mountain_slots = min(
+        num_tiles,
+        max(1, math.ceil(mountain_density_range[1] * area)),
+    )
+    _, mountain_indices = jax.lax.top_k(gumbel_noise, max_mountain_slots)
 
     # Mark the chosen cells in one scatter. This used to be a lax.scan whose
     # length is num_tiles // 4 — a hundred-odd sequential steps, each writing a
     # single cell of the whole board. The indices are distinct (top_k), so one
     # masked scatter does the same work in one op.
-    mountain_mask = jnp.arange(max_mountains) < num_mountains
+    mountain_mask = jnp.arange(max_mountain_slots) < num_mountains
     chosen_m = jnp.zeros(num_tiles, dtype=bool).at[mountain_indices].set(mountain_mask)
     grid = jnp.where(chosen_m.reshape(grid_dims), -2, grid)
 

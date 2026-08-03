@@ -4,6 +4,7 @@ import jax.numpy as jnp
 import pytest
 
 from generals.core import game
+from generals.core.rendering import JaxGameAdapter
 
 
 def create_test_grid(size=4):
@@ -37,6 +38,20 @@ def test_create_initial_state():
     # Check initial game state
     assert state.time == 0
     assert state.winner == -1
+    assert jnp.array_equal(state.grid_dims, jnp.asarray([4, 4], dtype=jnp.int32))
+
+
+def test_create_initial_state_preserves_active_dims_when_grid_is_padded():
+    grid = jnp.pad(create_test_grid(3), ((0, 1), (0, 2)), constant_values=-2)
+
+    state = game.create_initial_state(grid, grid_dims=(3, 3))
+
+    assert state.armies.shape == (4, 5)
+    assert jnp.array_equal(state.grid_dims, jnp.asarray([3, 3], dtype=jnp.int32))
+
+    adapter = JaxGameAdapter(state, ["player-0", "player-1"])
+    assert adapter.grid_dims == (3, 3)
+    assert set(adapter.get_infos()) == {"player-0", "player-1"}
 
 
 def test_step_pass_action():

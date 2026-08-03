@@ -20,9 +20,9 @@ exported.
 
 ## Stage roadmap and current status
 
-| Stage | Scope | Dependency | Status when planned |
+| Stage | Scope | Dependency | Current status |
 |---|---|---|---|
-| 0 | Environments, constraints, baselines | none | partial; GPU setup pending |
+| 0 | Environments, constraints, baselines | none | complete; recorded 2026-08-02 |
 | 1 | Wire and memory automaton | 0 | JAX candidate exists; 17 focused tests pass |
 | 2 | Features, actions, legality, D4 | 1 | JAX candidate exists; ABI fixes pending |
 | 3 | Dense CNN actor | 2 | JAX candidate exists; pre-freeze fixes pending |
@@ -237,6 +237,58 @@ baseline correctness/performance, and pin arena constraints before model work.
 - The C++ reference target builds from a clean directory.
 - Arena constraints are verified rather than assumed; the working latency gate
   is set from those constraints.
+
+### Completion record — 2026-08-02
+
+Stage 0 is complete. The reproducible commands, environment versions, arena-source
+links, benchmark table, baseline table, and remaining toolchain risk are in
+docs/stage0.md.
+
+- Added separate CPython 3.12.10 CPU and CUDA environment specifications plus
+  complete transitive lock files. The Makefile enforces uv 0.9.18 and installs
+  the locks idempotently; both environments pass uv pip check. The CPU
+  environment starts from competition/requirements.txt, while the training
+  environment uses JAX/jaxlib 0.11.0 CUDA 13 and Optax 0.2.8.
+- .venv-train/bin/python scripts/environment_report.py --require-gpu
+  confirmed the GPU backend on an NVIDIA GeForce RTX 3090 (24,576 MiB,
+  driver 595.84). JAX reported a 17.67-GiB allocator limit.
+- .venv-cpu/bin/python -m pytest -q passed all 114 tests. The 26 focused
+  memory/feature/symmetry/network tests pass, and the new Stage 0 contract
+  tests cover the 16 dimension pairs and their retained pool metadata, castle
+  stripping, preset constants, and the 26% mountain-density ceiling.
+- .venv-train/bin/python bench.py measured map generation at all five required
+  pool sizes. Median throughput was 16.5K, 30.8K, 55.7K, 93.0K, and 101.4K
+  boards/s at sizes 512 through 8192. Full environment stepping measured
+  2.072M, 2.881M, 3.306M, 3.657M, and 3.749M steps/s at the same sizes.
+  Each rate is the median of three samples lasting at least 0.5 seconds;
+  compile/warmup is separate. Actions are dynamic JIT inputs and every scan
+  materializes the full TimeStep history to prevent dead-code elimination.
+- A tracked-only export of the C++ expander built from a clean temporary
+  directory. Against the Python expander on seed 0, both seat orders reached
+  the 1200-turn limit as draws with no castles built. This is a protocol/build
+  smoke baseline, not a statistical evaluation.
+- The arena documentation was rechecked on 2026-08-02. The 10-second first
+  reply, 150-ms later replies, 50-fault forfeit, CPU-only execution on one
+  dedicated core, 2-GB memory limit, offline build/runtime, CPython 3.12.10,
+  g++ 12.2, 50-MB zip, 512-MB unpacked, and 10,000-file limits remain current.
+  run.sh is required; build.sh is optional and runs once at intake. The working
+  full-path latency gate is p99 <= 100 ms. The docs do not publish a CPU ISA or
+  numeric thread/process cap.
+
+Configured mountain density remains 0.24–0.26 *before* the generator carves
+9–11 castle cells out of the mountain set. Competition mode then strips those
+castles to plain, so realized playable mountain density is lower. Training must
+use the competition preset rather than reconstruct this distribution.
+
+No wire, memory, feature, action, or model contract changed. Three Stage 0
+corrections are explicit: every GameState now retains the exact unpadded H/W
+needed to derive the training active mask; competition/matchup.py accepts
+clean-copy agent paths outside the repository; and the map generator's static
+mountain capacity now honors configured densities above 25% instead of clipping
+them before castle carving. The latter changes seeds that sample a pre-carve
+density over 25%.
+The local clean build used g++ 13.3 because arena g++ 12.2 is not installed;
+exact compiler parity remains a Stage 12 submission rehearsal check.
 
 ---
 

@@ -49,7 +49,11 @@ def build_agent(run_sh: Path) -> None:
     build = run_sh.parent / "build.sh"
     if not build.exists():
         return
-    print(f"[matchup] building {build.relative_to(REPO_ROOT)}", file=sys.stderr)
+    try:
+        display_path = build.relative_to(REPO_ROOT)
+    except ValueError:
+        display_path = build
+    print(f"[matchup] building {display_path}", file=sys.stderr)
     result = subprocess.run(["bash", str(build)], cwd=str(build.parent))
     if result.returncode != 0:
         sys.exit(f"[matchup] build failed: {build}")

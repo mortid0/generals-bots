@@ -44,6 +44,7 @@ class GameState(NamedTuple):
         mountains: (H, W) boolean mask of mountain positions.
         passable: (H, W) boolean mask of passable cells (not mountains).
         general_positions: (2, 2) array of [row, col] for each general.
+        grid_dims: (2,) array containing the active, unpadded [height, width].
         time: Scalar, current game timestep.
         winner: Scalar, -1 if game ongoing, 0 or 1 if that player won.
         pool_idx: Scalar, index into the pre-generated state pool for auto-reset.
@@ -57,6 +58,7 @@ class GameState(NamedTuple):
     mountains: jnp.ndarray
     passable: jnp.ndarray
     general_positions: jnp.ndarray
+    grid_dims: jnp.ndarray
     time: jnp.ndarray
     winner: jnp.ndarray
     pool_idx: jnp.ndarray
@@ -90,7 +92,10 @@ class GameInfo(NamedTuple):
 DIRECTIONS = jnp.array([[-1, 0], [1, 0], [0, -1], [0, 1]], dtype=jnp.int32)
 
 
-def create_initial_state(grid: jnp.ndarray) -> GameState:
+def create_initial_state(
+    grid: jnp.ndarray,
+    grid_dims: tuple[int, int] | jnp.ndarray | None = None,
+) -> GameState:
     """
     Create initial game state from a numeric grid.
 
@@ -101,11 +106,15 @@ def create_initial_state(grid: jnp.ndarray) -> GameState:
             - 1: Player 0's general
             - 2: Player 1's general
             - 40-50: Castle with that army value
+        grid_dims: Active, unpadded (height, width). Defaults to ``grid.shape``.
 
     Returns:
         GameState ready for gameplay.
     """
     H, W = grid.shape
+    if grid_dims is None:
+        grid_dims = (H, W)
+    active_grid_dims = jnp.asarray(grid_dims, dtype=jnp.int32)
 
     is_general_0 = grid == 1
     is_general_1 = grid == 2
@@ -134,6 +143,7 @@ def create_initial_state(grid: jnp.ndarray) -> GameState:
         mountains=mountains,
         passable=passable,
         general_positions=general_positions,
+        grid_dims=active_grid_dims,
         time=jnp.int32(0),
         winner=jnp.int32(-1),
         pool_idx=jnp.int32(0),
