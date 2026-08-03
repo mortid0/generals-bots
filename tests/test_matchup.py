@@ -8,6 +8,7 @@ move, and deathtouch never fires. These tests pin the composition.
 """
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import pytest
@@ -23,6 +24,28 @@ import matchup  # noqa: E402
 
 PASS = jnp.array([1, 0, 0, 0, 0], dtype=jnp.int32)
 COMPETITION_DEATHTOUCH_TURN = 800
+
+
+def test_build_agent_accepts_clean_copy_outside_repo(tmp_path, monkeypatch):
+    """Submission rehearsals build tracked exports in a temporary directory."""
+    agent_dir = tmp_path / "expander_cpp"
+    agent_dir.mkdir()
+    run_sh = agent_dir / "run.sh"
+    build_sh = agent_dir / "build.sh"
+    run_sh.write_text("#!/usr/bin/env bash\n")
+    build_sh.write_text("#!/usr/bin/env bash\n")
+
+    calls = []
+
+    def fake_run(command, cwd):
+        calls.append((command, cwd))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(matchup.subprocess, "run", fake_run)
+
+    matchup.build_agent(run_sh)
+
+    assert calls == [(["bash", str(build_sh)], str(agent_dir))]
 
 
 def open_board(size=8, time=0):

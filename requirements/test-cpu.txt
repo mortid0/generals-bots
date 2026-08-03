@@ -1,0 +1,11 @@
+# Reproducible CPython 3.12 correctness environment.
+#
+# Start from the exact package set exposed by the competition image, then add
+# the repository's non-arena runtime dependencies and test runner. Install this
+# file into a dedicated CPU virtualenv; do not combine it with
+# requirements/training-gpu.txt because that file selects a CUDA JAX wheel.
+-r ../competition/requirements.txt
+
+pygame==2.6.1
+python-socketio[client]==5.16.3
+pytest==9.1.1

@@ -77,8 +77,8 @@ class JaxGameAdapter:
         self.agents = agents
         self.channels = JaxChannelsAdapter(state, agents)
 
-        # Grid dimensions
-        self.grid_dims = state.armies.shape
+        # The state arrays may be pool-padded; render only the active rectangle.
+        self.grid_dims = tuple(int(dim) for dim in np.asarray(state.grid_dims))
 
         # General positions
         self.general_positions = {}
@@ -121,8 +121,10 @@ class JaxGameAdapter:
                 mountains=jnp.array(self.channels.mountains),
                 passable=jnp.array(np.logical_not(self.channels.mountains)),
                 general_positions=jnp.array([self.general_positions[agent] for agent in self.agents]),
+                grid_dims=jnp.asarray(self.grid_dims, dtype=jnp.int32),
                 time=jnp.int32(self.time),
                 winner=jnp.int32(-1),
+                pool_idx=jnp.int32(0),
             )
             self._info = game.get_info(state)
 
@@ -144,6 +146,7 @@ class JaxGameAdapter:
     def update_from_state(self, state: GameState, info: GameInfo = None):
         """Update the adapter with a new state."""
         self.channels = JaxChannelsAdapter(state, self.agents)
+        self.grid_dims = tuple(int(dim) for dim in np.asarray(state.grid_dims))
         self.time = int(state.time)
         self._info = info
 

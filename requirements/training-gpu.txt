@@ -1,0 +1,14 @@
+# Reproducible RTX 3090 training environment (Linux x86_64, CPython 3.12).
+#
+# JAX's cuda13 extra vendors the CUDA runtime and cuDNN. It needs an NVIDIA
+# driver >= 580 and supports the 3090's SM 8.6 architecture. Keep this in a
+# virtualenv separate from requirements/test-cpu.txt.
+jax[cuda13]==0.11.0
+numpy==2.4.6
+optax==0.2.8
+pygame==2.6.1
+python-socketio[client]==5.16.3
+pytest==9.1.1
+
+# The actor is deliberately implemented in pure JAX (training/network.py), so
+# v1 does not depend on Flax or another model framework.

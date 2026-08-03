@@ -203,7 +203,7 @@ class GeneralsEnv:
         )
         if self.build_castles:
             grid = _build_castles.strip_neutral_castles(grid)
-        return create_initial_state(grid.astype(jnp.int32))
+        return create_initial_state(grid.astype(jnp.int32), grid_dims=(h, w))
 
 
 

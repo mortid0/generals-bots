@@ -150,10 +150,12 @@ def test_env_composition_build_next_to_general_is_not_a_touch():
 
 def test_competition_preset_pins_the_format():
     env = GeneralsEnv(mode="competition")
+    # Rectangular maps: sides drawn in [18, 21], pool padded to 21.
+    assert env._fixed_dims is None
+    assert (env.min_grid_size, env.max_grid_size, env.pad_to) == (18, 21, 21)
     assert env.truncation == 1200
     assert env.build_castles is True
     assert env.deathtouch_turn == 800
     assert env.perfect_info is False  # fog of war, like the original generals.io
-    # rectangular maps: sides drawn in [18, 21], pool padded to 22
-    assert env._fixed_dims is None
-    assert (env.min_grid_size, env.max_grid_size, env.pad_to) == (18, 21, 21)
+    assert env.mountain_density_range == (0.24, 0.26)
+    assert env.num_castles_range == (9, 11)

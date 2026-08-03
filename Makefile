@@ -1,11 +1,64 @@
-.PHONY: test bench match
+.PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
+
+UV ?= uv
+UV_VERSION ?= 0.9.18
+PYTHON_VERSION ?= 3.12.10
+CPU_ENV ?= .venv-cpu
+TRAIN_ENV ?= .venv-train
+CPU_PYTHON := $(CPU_ENV)/bin/python
+TRAIN_PYTHON := $(TRAIN_ENV)/bin/python
+
+check-uv:
+	@test "$$($(UV) --version)" = "uv $(UV_VERSION)" || { \
+		echo "expected uv $(UV_VERSION); got $$($(UV) --version)" >&2; \
+		exit 1; \
+	}
+
+lock: check-uv
+	$(UV) pip compile --python-version $(PYTHON_VERSION) \
+		--index https://download.pytorch.org/whl/cpu \
+		--index-strategy unsafe-best-match \
+		--output-file requirements/test-cpu.lock requirements/test-cpu.txt
+	$(UV) pip compile --python-version $(PYTHON_VERSION) \
+		--output-file requirements/training-gpu.lock requirements/training-gpu.txt
 
 test:
-	pytest tests
+	$(CPU_PYTHON) -m pytest -q tests
+
+test-focused:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_memory_automaton.py \
+		tests/test_features.py \
+		tests/test_symmetry.py \
+		tests/test_network.py
 
 bench:
-	python bench.py
+	$(TRAIN_PYTHON) bench.py
 
 # Local match between two reference bots under the competition ruleset
 match:
-	python competition/matchup.py --mode competition
+	$(CPU_PYTHON) competition/matchup.py --mode competition
+
+env-cpu: check-uv
+	$(UV) venv --python $(PYTHON_VERSION) --clear $(CPU_ENV)
+	$(UV) pip install --python $(CPU_PYTHON) \
+		--index https://download.pytorch.org/whl/cpu \
+		--index-strategy unsafe-best-match \
+		-r requirements/test-cpu.lock
+	$(UV) pip install --python $(CPU_PYTHON) --no-deps -e .
+
+env-train: check-uv
+	$(UV) venv --python $(PYTHON_VERSION) --clear $(TRAIN_ENV)
+	$(UV) pip install --python $(TRAIN_PYTHON) -r requirements/training-gpu.lock
+	$(UV) pip install --python $(TRAIN_PYTHON) --no-deps -e .
+
+env-report:
+	$(TRAIN_PYTHON) scripts/environment_report.py --require-gpu
+
+reference-build:
+	$(CPU_PYTHON) scripts/stage0_baseline.py --build-only
+
+# One deterministic, seat-swapped smoke baseline. Stage reports should add
+# larger seed sets rather than silently treating two games as an evaluation.
+baseline:
+	$(CPU_PYTHON) scripts/stage0_baseline.py --seed 0
