@@ -24,7 +24,7 @@ exported.
 |---|---|---|---|
 | 0 | Environments, constraints, baselines | none | complete; recorded 2026-08-02 |
 | 1 | Wire and memory automaton | 0 | complete; recorded 2026-08-02 |
-| 2 | Features, actions, legality, D4 | 1 | JAX candidate exists; ABI fixes pending |
+| 2 | Features, actions, legality, D4 | 1 | complete; recorded 2026-08-03 |
 | 3 | Dense CNN actor | 2 | JAX candidate exists; pre-freeze fixes pending |
 | 4 | Asymmetric critic | 2 | not started |
 | 5 | Batched rollout collector | 1–4 | not started |
@@ -417,9 +417,10 @@ At minimum include:
   opponent source with army at least two to our general; immediate adjacency
   alone is not the complete requested deathtouch feature.
 
-Global scalars include turn fraction, turns remaining, production parity,
-continuous signed deathtouch countdown, active flag, seat, land/army totals
-and differences, and build availability.
+Global scalars include turn fraction, turns remaining, structure-production
+parity, next-step 50-turn land-production phase, continuous signed deathtouch
+countdown, active flag, seat, active-board fraction, land/army totals and
+differences, and build availability.
 
 ### Action representation
 
@@ -462,6 +463,51 @@ masked when no legal move exists. Pass remains legal.
 - Features are finite and D4-equivariant.
 - No action sampled by the policy distribution violates a known exact legality
   rule.
+
+### Completion record — 2026-08-03
+
+Stage 2 is complete. The frozen channel, scalar, action, legality, padding,
+policy, and D4 contracts and their C++ consumer rules are recorded in
+`docs/stage2.md`.
+
+- `CHANNEL_ABI_VERSION = 1`, `SCALAR_ABI_VERSION = 1`, and
+  `ACTION_ABI_VERSION = 1` are frozen independently. The actor consumes 31
+  ordered `float32` planes, 16 ordered `float32` scalars, and exact Boolean
+  move/build masks on one physical 21x21 canvas.
+- Real competition rectangles are top-left active before augmentation. Exact
+  deployment wire/memory grids are padded only on the bottom and right;
+  training must retain `grid_dims`. Every feature and conditional mask is
+  zero/false outside the active mask, and land normalization counts only
+  active cells.
+- The scalar ABI exposes the next 50-turn land-production tick and active
+  board area explicitly. Channel 28 uses high-valued eight-hop proximity at
+  visible enemy threat sources rather than low-valued normalized distance.
+- Build costs exactly mirror the engine's 35-base Manhattan surcharge and
+  builds require an active own plain cell with army at least cost. Moves
+  require an active own source with army at least two and an active,
+  non-mountain destination, using the complete frozen frame-zero mountain map
+  through fog. Half-move aliases are masked at army two, where half and
+  all-but-one execute the same engine action.
+- The frozen hierarchical action ABI uses move/build/pass type order, eight
+  channel-major move conditionals, row-major build conditionals, canonical
+  engine actions, a canonical-pass sentinel for invalid semantic encodes,
+  exact negative-infinity legality masks, finite inert empty
+  heads, fail-closed malformed-action log-probabilities, and first-index
+  greedy ties in move/build/pass priority.
+- D4 transforms use exact physical tensor dimensions. Planes, active and
+  legality masks, coordinates, directions, actions, and conditional
+  log-probabilities transform together; split groups are preserved and type
+  probabilities remain separate. Padded rectangles move within the 21x21
+  canvas rather than being repacked to their real dimensions.
+- Actor feature, policy, and network executable structure remains on the
+  `WireFrame`/`MemoryState` side of the privileged-state boundary. Engine
+  state appears only in oracle tests.
+- `make test-stage2` passed 67 tests in 40.04s, `make test-focused` passed 112
+  tests in 70.74s, and the full suite passed 200 tests in 98.39s. Stage 2 has
+  no performance or throughput benchmark gate, so no benchmark is reported.
+- The Stage 3 network candidate is not frozen by this completion. Its trunk
+  pool-broadcast and type-head mean/max reductions still include inactive
+  canvas cells; Stage 3 must make those reductions active-masked.
 
 ---
 
@@ -563,6 +609,10 @@ reset, truncation, and D4 behavior.
   over time.
 - Both player observations, actor memories, actions, behavior log-probabilities,
   rewards, values, and reset state carried on device.
+- Store the canonical engine actions emitted by `sample`/`greedy` directly;
+  never reconstruct them from semantic type/site coordinates. Any such
+  coordinate path must retain and check validity before `encode_action`, whose
+  invalid-input sentinel is a legal pass rather than a loud failure.
 - Pre-generated competition map pools covering all 16 H/W combinations.
 - Per-environment D4 transform held constant for the complete sequence.
 - Correct handling of `TimeStep.last_state` for truncation bootstrap before
@@ -583,6 +633,20 @@ reset, truncation, and D4 behavior.
 - No host callback or per-step synchronization appears in the hot scan.
 
 ### Performance sweep
+
+Account for feature construction as its own hot-path component. Report raw
+environment-only, wire/memory/features, actor-plus-features, and full-collector
+throughput so actor inference share does not hide preprocessing.
+
+A Stage 2 diagnostic measured roughly 340K feature env-steps/s versus the
+Stage 0 raw-environment baseline of roughly 3.3M env-steps/s. Around 90% of
+feature time was in the three 42-round geodesic fields. Testing one pad per
+relaxation round and fusing all three fields into one loop produced no
+measurable gain after XLA, so this is currently intrinsic sequential work.
+
+`DISTANCE_HORIZON = 42` is frozen by the feature ABI. Stage 5 must report its
+cost separately and must not silently shorten the horizon to meet a throughput
+target; the combined actor/collector measurements decide the actual budget.
 
 Benchmark environment counts 512 through 8192 and rollout lengths 32, 64, and
 128. Record:

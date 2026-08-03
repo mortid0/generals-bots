@@ -27,12 +27,15 @@ import jax
 import jax.numpy as jnp
 import jax.random as jrandom
 
+from training.policy import MOVE_CHANNELS, TYPE_NAMES, move_mask_to_channels
+
 CHANNELS = 48
 DILATIONS = (1, 2, 4, 1, 2, 4)
 POOL_BLOCKS = (1, 3, 5)
 TYPE_HIDDEN = 64
 FILM_HIDDEN = 32
-NUM_MOVE_CHANNELS = 8  # dirs 0-3 = move all-but-one, 4-7 = move half
+NUM_MOVE_CHANNELS = len(MOVE_CHANNELS)
+NUM_ACTION_TYPES = len(TYPE_NAMES)
 INIT_TYPE_PRIOR = (0.90, 0.03, 0.07)  # move, build, pass
 
 
@@ -108,7 +111,7 @@ def init_actor(key, n_planes: int, n_scalars: int) -> dict:
     type_in = 2 * CHANNELS + n_scalars + n_summary
     params["type_mlp"] = {
         "hidden": _linear_init(next(keys), TYPE_HIDDEN, type_in),
-        "out": _linear_init(next(keys), 3, TYPE_HIDDEN, scale=0.01),
+        "out": _linear_init(next(keys), NUM_ACTION_TYPES, TYPE_HIDDEN, scale=0.01),
     }
     params["type_mlp"]["out"]["b"] = jnp.log(jnp.array(INIT_TYPE_PRIOR, jnp.float32))
     return params
@@ -169,9 +172,3 @@ def actor_forward(
     type_logits = _linear(params["type_mlp"]["out"], h)
 
     return ActorOutputs(move_logits, build_logits, type_logits)
-
-
-def move_mask_to_channels(move_mask: jnp.ndarray) -> jnp.ndarray:
-    """(H, W, 4) legality -> (8, H, W): full and half share validity."""
-    m = jnp.transpose(move_mask, (2, 0, 1))
-    return jnp.concatenate([m, m], axis=0)

@@ -1,5 +1,5 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
-.PHONY: test-stage1 stage1-golden stage1-golden-update
+.PHONY: test-stage1 test-stage2 stage1-golden stage1-golden-update
 
 UV ?= uv
 UV_VERSION ?= 0.9.18
@@ -31,6 +31,12 @@ test-stage1:
 		tests/test_memory_automaton.py \
 		tests/test_stage1_golden.py
 
+test-stage2:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_features.py \
+		tests/test_policy.py \
+		tests/test_symmetry.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
@@ -42,6 +48,7 @@ test-focused:
 		tests/test_memory_automaton.py \
 		tests/test_stage1_golden.py \
 		tests/test_features.py \
+		tests/test_policy.py \
 		tests/test_symmetry.py \
 		tests/test_network.py
 

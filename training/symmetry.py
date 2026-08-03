@@ -45,8 +45,26 @@ DIR_PERM_ARR = jnp.array(DIR_PERM, dtype=jnp.int32)  # (8, 4) for traced dirs
 INVERSE = tuple(s if s >= 4 else (4 - s) % 4 for s in range(NUM_SYMS))
 
 
+def _validate_symmetry(s: int) -> None:
+    """Require the static Python symmetry selector used by all D4 helpers."""
+    if type(s) is not int:  # bools, arrays, and tracers are not static selectors.
+        raise TypeError("s must be a static Python int in [0, 7]")
+    if not 0 <= s < NUM_SYMS:
+        raise ValueError("s must be in [0, 7]")
+
+
+def _validate_dims(H: int, W: int) -> None:
+    if type(H) is not int or type(W) is not int:
+        raise TypeError("H and W must be static Python ints")
+    if H <= 0 or W <= 0:
+        raise ValueError("H and W must be positive")
+
+
 def transform_plane(x: jnp.ndarray, s: int) -> jnp.ndarray:
     """Apply symmetry s to the last two axes of x."""
+    _validate_symmetry(s)
+    if getattr(x, "ndim", 0) < 2:
+        raise ValueError("plane must have at least two dimensions")
     x = jnp.rot90(x, k=s % 4, axes=(-2, -1))
     if s >= 4:
         x = jnp.flip(x, axis=-1)
@@ -55,6 +73,8 @@ def transform_plane(x: jnp.ndarray, s: int) -> jnp.ndarray:
 
 def transform_coords(r, c, s: int, H: int, W: int):
     """Map cell (r, c) on an (H, W) board the way transform_plane moves it."""
+    _validate_symmetry(s)
+    _validate_dims(H, W)
     h, w = H, W
     for _ in range(s % 4):
         r, c, h, w = w - 1 - c, r, w, h
@@ -65,17 +85,127 @@ def transform_coords(r, c, s: int, H: int, W: int):
 
 def transformed_dims(s: int, H: int, W: int) -> tuple[int, int]:
     """Board dims after symmetry s ((W, H) for odd rotations)."""
+    _validate_symmetry(s)
+    _validate_dims(H, W)
     return (W, H) if s % 2 else (H, W)
+
+
+def transform_move_channels(x: jnp.ndarray, s: int) -> jnp.ndarray:
+    """Transform direction-bearing channel-first spatial tensors.
+
+    ``x`` has shape ``(..., 4, H, W)`` or ``(..., 8, H, W)``. Four-channel
+    tensors contain one channel per engine direction. Eight-channel tensors
+    contain the four full-move directions followed by their four half-move
+    twins. Spatial cells and directions transform together; the full/half
+    group is preserved.
+    """
+    _validate_symmetry(s)
+    if getattr(x, "ndim", 0) < 3:
+        raise ValueError("move channels must have shape (..., 4 or 8, H, W)")
+    n_channels = x.shape[-3]
+    if n_channels not in (4, 8):
+        raise ValueError("move channel axis must have length 4 or 8")
+
+    # DIR_PERM maps old direction -> new direction. jnp.take constructs the
+    # output, so it needs the inverse mapping: old direction for each new one.
+    old_for_new = [0] * 4
+    for old_direction, new_direction in enumerate(DIR_PERM[s]):
+        old_for_new[new_direction] = old_direction
+    channel_order = tuple(
+        old_direction + split_offset
+        for split_offset in range(0, n_channels, 4)
+        for old_direction in old_for_new
+    )
+    return jnp.take(
+        transform_plane(x, s),
+        jnp.asarray(channel_order, dtype=jnp.int32),
+        axis=-3,
+    )
+
+
+def transform_move_mask(mask: jnp.ndarray, s: int) -> jnp.ndarray:
+    """Transform a direction-last legality mask of shape ``(..., H, W, 4)``."""
+    _validate_symmetry(s)
+    if getattr(mask, "ndim", 0) < 3 or mask.shape[-1] != 4:
+        raise ValueError("move mask must have shape (..., H, W, 4)")
+    channel_first = jnp.moveaxis(mask, -1, -3)
+    return jnp.moveaxis(transform_move_channels(channel_first, s), -3, -1)
+
+
+def transform_conditional_log_probs(
+    move_site_logp: jnp.ndarray,
+    build_site_logp: jnp.ndarray,
+    s: int,
+    H: int,
+    W: int,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Transform flattened conditional policy heads into symmetry ``s``.
+
+    The move flattening order is ``(..., 8, H, W)`` in channel-major order;
+    the build order is row-major ``(..., H, W)``. Leading dimensions are
+    preserved. ``H`` and ``W`` are the physical dimensions of the input
+    tensors, including padding when the actor operates on a padded canvas.
+    Type probabilities are deliberately not accepted here because D4 does
+    not permute the move/build/pass type head.
+    """
+    _validate_symmetry(s)
+    _validate_dims(H, W)
+    if getattr(move_site_logp, "ndim", 0) < 1:
+        raise ValueError("move_site_logp must have a flat trailing axis")
+    if getattr(build_site_logp, "ndim", 0) < 1:
+        raise ValueError("build_site_logp must have a flat trailing axis")
+    if move_site_logp.shape[-1] != 8 * H * W:
+        raise ValueError("move_site_logp trailing axis must have length 8*H*W")
+    if build_site_logp.shape[-1] != H * W:
+        raise ValueError("build_site_logp trailing axis must have length H*W")
+
+    h2, w2 = transformed_dims(s, H, W)
+    move_shape = move_site_logp.shape[:-1]
+    build_shape = build_site_logp.shape[:-1]
+    move = move_site_logp.reshape(move_shape + (8, H, W))
+    build = build_site_logp.reshape(build_shape + (H, W))
+    move2 = transform_move_channels(move, s).reshape(move_shape + (8 * h2 * w2,))
+    build2 = transform_plane(build, s).reshape(build_shape + (h2 * w2,))
+    return move2, build2
+
+
+def inverse_transform_conditional_log_probs(
+    move_site_logp: jnp.ndarray,
+    build_site_logp: jnp.ndarray,
+    s: int,
+    H: int,
+    W: int,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Undo ``s`` on flat heads; ``H, W`` are the original physical dims."""
+    _validate_symmetry(s)
+    _validate_dims(H, W)
+    h2, w2 = transformed_dims(s, H, W)
+    return transform_conditional_log_probs(
+        move_site_logp,
+        build_site_logp,
+        INVERSE[s],
+        h2,
+        w2,
+    )
 
 
 def transform_spatial_tree(tree, s: int):
     """Apply symmetry s to spatial leaves while leaving wire scalars fixed.
 
-    Works on WireFrame (grids move, scalars don't) and MemoryState (all
-    leaves move), including either type nested anywhere in dicts, tuples, or
+    Works on WireFrame (grids move, scalars don't), MemoryState (all leaves
+    move), and ActorInputs (planes/build/active move, move-mask directions
+    also permute, scalars don't), including these types nested anywhere in
     other pytrees. Wire scalars may themselves have two or more batch axes,
     so dimensionality alone cannot identify spatial fields.
     """
+    _validate_symmetry(s)
+
+    # Local import keeps the low-level wire/memory symmetry module safe from
+    # import cycles if feature construction itself imports a D4 helper.
+    from training.features import ActorInputs
+
+    typed_leaves = (WireFrame, MemoryState, ActorInputs)
+
     def transform_node(node):
         if isinstance(node, WireFrame):
             return node._replace(
@@ -85,6 +215,14 @@ def transform_spatial_tree(tree, s: int):
             )
         if isinstance(node, MemoryState):
             return jax.tree.map(lambda x: transform_plane(x, s), node)
+        if isinstance(node, ActorInputs):
+            return node._replace(
+                planes=transform_plane(node.planes, s),
+                scalars=node.scalars,
+                move_mask8=transform_move_channels(node.move_mask8, s),
+                build_mask=transform_plane(node.build_mask, s),
+                active=transform_plane(node.active, s),
+            )
         return (
             transform_plane(node, s) if getattr(node, "ndim", 0) >= 2 else node
         )
@@ -92,17 +230,37 @@ def transform_spatial_tree(tree, s: int):
     return jax.tree.map(
         transform_node,
         tree,
-        is_leaf=lambda node: isinstance(node, (WireFrame, MemoryState)),
+        is_leaf=lambda node: isinstance(node, typed_leaves),
     )
 
 
 def transform_action(action: jnp.ndarray, s: int, H: int, W: int) -> jnp.ndarray:
     """Apply symmetry s to a [pass, row, col, dir, split] action.
 
-    Coordinates and direction transform unconditionally; for pass actions
-    they are meaningless either way, and builds only use the coordinates.
+    ``H`` and ``W`` are the physical tensor dimensions, not the dimensions of
+    a possibly smaller active rectangle inside a padded tensor. Moves map
+    coordinates and direction while preserving split. Builds map only their
+    coordinates and remain canonical with zero direction/split. Pass remains
+    the single canonical action ``[1, 0, 0, 0, 0]``.
     """
+    _validate_symmetry(s)
+    _validate_dims(H, W)
+    if getattr(action, "shape", None) != (5,):
+        raise ValueError("action must have shape (5,)")
     p, r, c, d, sp = action[0], action[1], action[2], action[3], action[4]
     r2, c2 = transform_coords(r, c, s, H, W)
-    d2 = DIR_PERM_ARR[s, d]
-    return jnp.stack([p, r2, c2, d2, sp]).astype(action.dtype)
+    is_move = p == 0
+    is_pass = p == 1
+    # Non-move auxiliary fields are semantically unused. Select direction 0
+    # before the gather so even non-canonical pass/build aliases are safe.
+    d2 = DIR_PERM_ARR[s, jnp.where(is_move, d, 0)]
+    zero = jnp.zeros_like(p)
+    return jnp.stack(
+        [
+            p,
+            jnp.where(is_pass, zero, r2),
+            jnp.where(is_pass, zero, c2),
+            jnp.where(is_move, d2, zero),
+            jnp.where(is_move, sp, zero),
+        ]
+    ).astype(action.dtype)

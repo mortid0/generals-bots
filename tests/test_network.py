@@ -21,18 +21,22 @@ from tests.test_memory_automaton import frame, give
 def actor_inputs(state, player=0, seat=0):
     f = frame(state, player)
     mem = M.init_from_frame(f)
-    active = jnp.ones(f.type_grid.shape, dtype=bool)
-    planes = F.feature_planes(f, mem, active)
-    build_mask = F.legal_build_mask(f)
-    scalars = F.film_scalars(f, seat=seat, build_ok=build_mask)
-    move_mask8 = N.move_mask_to_channels(F.legal_move_mask(f, mem))
-    return planes, scalars, move_mask8, build_mask
+    return F.actor_inputs(f, mem, seat=seat)
 
 
 def make_dist(params, state, player=0):
-    planes, scalars, move_mask8, build_mask = actor_inputs(state, player)
-    out = N.actor_forward(params, planes, scalars, move_mask8, build_mask)
-    return P.make_dist(out, move_mask8, build_mask), (move_mask8, build_mask)
+    inputs = actor_inputs(state, player)
+    out = N.actor_forward(
+        params,
+        inputs.planes,
+        inputs.scalars,
+        inputs.move_mask8,
+        inputs.build_mask,
+    )
+    return P.make_dist(out, inputs.move_mask8, inputs.build_mask), (
+        inputs.move_mask8,
+        inputs.build_mask,
+    )
 
 
 def fresh_params(seed=0):
@@ -47,9 +51,15 @@ def rich_state():
 
 def test_forward_shapes_and_finiteness():
     params = fresh_params()
-    planes, scalars, move_mask8, build_mask = actor_inputs(rich_state())
-    out = N.actor_forward(params, planes, scalars, move_mask8, build_mask)
-    H, W = build_mask.shape
+    inputs = actor_inputs(rich_state())
+    out = N.actor_forward(
+        params,
+        inputs.planes,
+        inputs.scalars,
+        inputs.move_mask8,
+        inputs.build_mask,
+    )
+    H, W = inputs.build_mask.shape
     assert out.move_logits.shape == (8, H, W)
     assert out.build_logits.shape == (H, W)
     assert out.type_logits.shape == (3,)
@@ -138,25 +148,43 @@ def test_greedy_is_legal_argmax():
 
 def test_film_scalars_change_logits():
     params = fresh_params(6)
-    planes, scalars, move_mask8, build_mask = actor_inputs(rich_state())
-    out0 = N.actor_forward(params, planes, scalars, move_mask8, build_mask)
+    inputs = actor_inputs(rich_state())
+    out0 = N.actor_forward(
+        params,
+        inputs.planes,
+        inputs.scalars,
+        inputs.move_mask8,
+        inputs.build_mask,
+    )
     # FiLM output layers are zero-init, so gradients (not values) prove the
     # wiring: nudge the film params and the logits must respond.
     bumped = jax.tree.map(lambda x: x, params)
     bumped["blocks"][0]["film"]["out"]["w"] = (
         params["blocks"][0]["film"]["out"]["w"] + 0.1
     )
-    out1 = N.actor_forward(bumped, planes, scalars, move_mask8, build_mask)
+    out1 = N.actor_forward(
+        bumped,
+        inputs.planes,
+        inputs.scalars,
+        inputs.move_mask8,
+        inputs.build_mask,
+    )
     assert not bool(jnp.allclose(out0.move_logits, out1.move_logits))
 
 
 def test_gradients_flow_to_all_param_groups():
     params = fresh_params(7)
-    planes, scalars, move_mask8, build_mask = actor_inputs(rich_state())
+    inputs = actor_inputs(rich_state())
 
     def loss(p):
-        out = N.actor_forward(p, planes, scalars, move_mask8, build_mask)
-        dist = P.make_dist(out, move_mask8, build_mask)
+        out = N.actor_forward(
+            p,
+            inputs.planes,
+            inputs.scalars,
+            inputs.move_mask8,
+            inputs.build_mask,
+        )
+        dist = P.make_dist(out, inputs.move_mask8, inputs.build_mask)
         action = jnp.array([1, 0, 0, 0, 0], dtype=jnp.int32)  # pass
         return -P.log_prob(dist, action) - 0.1 * P.entropies(dist).sum()
 
