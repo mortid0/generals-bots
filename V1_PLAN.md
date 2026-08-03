@@ -25,7 +25,7 @@ exported.
 | 0 | Environments, constraints, baselines | none | complete; recorded 2026-08-02 |
 | 1 | Wire and memory automaton | 0 | complete; recorded 2026-08-02 |
 | 2 | Features, actions, legality, D4 | 1 | complete; recorded 2026-08-03 |
-| 3 | Dense CNN actor | 2 | JAX candidate exists; pre-freeze fixes pending |
+| 3 | Dense CNN actor | 2 | complete; recorded 2026-08-03 |
 | 4 | Asymmetric critic | 2 | not started |
 | 5 | Batched rollout collector | 1–4 | not started |
 | 6 | PPO learner/checkpoints | 5 | not started |
@@ -556,6 +556,46 @@ benefit justifies C++ complexity.
 - The actor has no dependency on privileged state.
 - The architecture uses only operations accepted for the C++ inference plan.
 
+### Evaluation and follow-up — 2026-08-03
+
+The first evaluation passed the golden check (superseded SHA-256
+`54e9a7b8e7f416f6475ac9f8cd936222c6a0d7f2faaddd5b4d2181c429ed5518`),
+25 Stage 3 tests, the RTX 3090 benchmark, and `git diff --check`. It failed both
+cross-cut suites on the same obsolete `training.network` helper re-export
+assertion: focused had 1 failure and 127 passes; full had 1 failure and 215
+passes. The stage therefore did not pass its initial exit gate.
+
+The follow-up removes that stale assertion, includes the Stage 2 policy suite
+in `make test-stage3`, pins the three gradient-scenario mask counts, and
+introduces initializer version 2 without changing weight ABI 1. Its first
+fixture hardening passed all CPU gates, but later review found four additional
+type-input blind spots; its SHA-256
+`4a7e3090eb2de6c3f8007340bf9363cdf5bf621476bdf099e43bfea00fc73420` is
+therefore superseded.
+
+The second fixture hardening now distinguishes eight plausible C++ port errors,
+including the final trunk and conditional-summary concatenation orders and both
+normalized log-count semantics. CPU verification passed the golden check
+with SHA-256
+`0076feded47fe6ee775e05a594285f525f389ad91f4a70514673f8463a7f9613`,
+but that fixture is superseded after further review found that all 16 ReLUs
+were no-ops and residual/pool ordering was unobservable.
+
+The third hardening gives every ReLU site an independently observable negative
+sentinel and pins pool-after-residual-ReLU ordering at blocks 2, 4, and 6. Final
+CPU verification passed the golden check (SHA-256
+`83954fa7118183288f9db716c3e596c4933c267ebb14fb44d0231fc5c969165f`),
+75 Stage 3 tests, 159 focused tests, 247 full tests, and `git diff --check`.
+The recorded v2 diagnostic reduced post-block activation standard deviation
+from a v1 endpoint of `7.97` to `0.90` and absolute maximum from `42.4` to
+`6.88`; nonzero per-block `conv1`/`conv2` gradient RMS ranges confirm that the
+scaled initializer did not create a dead first step. The full timings,
+historical failures, explicit fixture limitations, and RTX 3090 benchmark are
+recorded in `docs/stage3.md`.
+
+All Stage 3 acceptance gates pass. Stage 3 is complete, and Stage 4 is
+unblocked from `WEIGHT_ABI_VERSION = 1` and `INITIALIZATION_VERSION = 2`.
+
 ---
 
 ## Stage 4 — Asymmetric centralized critic
@@ -644,9 +684,20 @@ feature time was in the three 42-round geodesic fields. Testing one pad per
 relaxation round and fusing all three fields into one loop produced no
 measurable gain after XLA, so this is currently intrinsic sequential work.
 
+The Stage 3 two-actor RTX 3090 sweep measured 21,168–22,598 environment
+steps/s from batch 512 through 8,192, with no scaling trend across that 16x
+range. A separate batch-1,024 timing split measured features at 2.64 ms (5.9%),
+actor inference at 41.82 ms (93.4%), and `env.step` at 0.29 ms (0.7%). Actor
+time was 15.8x feature time. The current planning baseline is therefore
+actor-bound; the earlier feature-only result remains useful component context,
+not the end-to-end bottleneck.
+
 `DISTANCE_HORIZON = 42` is frozen by the feature ABI. Stage 5 must report its
 cost separately and must not silently shorten the horizon to meet a throughput
-target; the combined actor/collector measurements decide the actual budget.
+target. It must remeasure after critic inference, sampling, storage, and
+sequence handling change the workload. Batch and sequence selection should
+consider actor cost and peak VRAM rather than optimizing the horizon from a
+feature-only rate.
 
 Benchmark environment counts 512 through 8192 and rollout lengths 32, 64, and
 128. Record:
@@ -698,6 +749,15 @@ L_floor = lambda * eligible * max(0, log(p_min) - log(P(build)))^2
 ```
 
 - Track eligible-state frequency separately from selected-build frequency.
+
+### Architecture-scaling guardrail
+
+Any actor width or depth change must report actor time, full-collector
+throughput, learner-update throughput, and peak VRAM against the frozen 48x6
+baseline; increasing batch alone did not improve the Stage 3 rollout harness.
+Track activation and gradient statistics at initialization and during early
+PPO. Initializer-only adjustments bump `INITIALIZATION_VERSION`; changes to
+parameter shapes or forward operations bump `WEIGHT_ABI_VERSION`.
 
 ### Exit gate
 

@@ -62,7 +62,7 @@ def joint_logsumexp(dist, move_available, build_available):
     return jax.nn.logsumexp(jnp.concatenate(parts))
 
 
-def test_action_abi_constants_and_network_compatibility_export():
+def test_action_abi_constants_and_network_compatibility():
     assert P.ACTION_ABI_VERSION == 1
     assert P.ACTION_FIELDS == ("kind", "row", "col", "direction", "split")
     assert P.TYPE_NAMES == ("move", "build", "pass")
@@ -81,7 +81,6 @@ def test_action_abi_constants_and_network_compatibility_export():
     assert (P.ENGINE_KIND_MOVE, P.ENGINE_KIND_PASS, P.ENGINE_KIND_BUILD) == (0, 1, 2)
     assert (P.TYPE_MOVE, P.TYPE_BUILD, P.TYPE_PASS) == (0, 1, 2)
     assert N.NUM_MOVE_CHANNELS == len(P.MOVE_CHANNELS)
-    assert N.move_mask_to_channels is P.move_mask_to_channels
 
     mask = (
         jnp.zeros((2, 3, 4), dtype=bool)

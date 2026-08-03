@@ -1,5 +1,7 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
-.PHONY: test-stage1 test-stage2 stage1-golden stage1-golden-update
+.PHONY: test-stage1 test-stage2 test-stage3
+.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update
+.PHONY: bench-stage3
 
 UV ?= uv
 UV_VERSION ?= 0.9.18
@@ -37,11 +39,23 @@ test-stage2:
 		tests/test_policy.py \
 		tests/test_symmetry.py
 
+test-stage3:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_policy.py \
+		tests/test_network.py \
+		tests/test_stage3_golden.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
 stage1-golden-update:
 	$(CPU_PYTHON) scripts/stage1_golden.py
+
+stage3-golden:
+	$(CPU_PYTHON) scripts/stage3_golden.py --check
+
+stage3-golden-update:
+	$(CPU_PYTHON) scripts/stage3_golden.py
 
 test-focused:
 	$(CPU_PYTHON) -m pytest -q \
@@ -50,10 +64,14 @@ test-focused:
 		tests/test_features.py \
 		tests/test_policy.py \
 		tests/test_symmetry.py \
-		tests/test_network.py
+		tests/test_network.py \
+		tests/test_stage3_golden.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py
+
+bench-stage3:
+	$(TRAIN_PYTHON) scripts/stage3_benchmark.py
 
 # Local match between two reference bots under the competition ruleset
 match:
