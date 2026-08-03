@@ -1,0 +1,849 @@
+# Competition CNN Bot — V1 Implementation Plan
+
+## V1 outcome
+
+V1 ends with a self-contained C++17 competition agent that:
+
+- speaks the repository's stdin/stdout protocol;
+- reproduces the JAX observation-memory and feature pipeline;
+- runs a trained dense-CNN policy with hierarchical move/build/pass actions;
+- applies an exact one-turn tactical layer for capture, mutual capture, and
+  deathtouch cases;
+- stays within the arena's per-move latency and packaging limits;
+- builds and runs without Python, JAX, or a GPU;
+- has been evaluated on held-out, seat-swapped competition seeds.
+
+The training system is JAX-based and targets a single RTX 3090. The deployed
+actor uses only information available on the wire. A separate asymmetric
+critic may use privileged simulator state during training and is never
+exported.
+
+## Stage roadmap and current status
+
+| Stage | Scope | Dependency | Status when planned |
+|---|---|---|---|
+| 0 | Environments, constraints, baselines | none | partial; GPU setup pending |
+| 1 | Wire and memory automaton | 0 | JAX candidate exists; 17 focused tests pass |
+| 2 | Features, actions, legality, D4 | 1 | JAX candidate exists; ABI fixes pending |
+| 3 | Dense CNN actor | 2 | JAX candidate exists; pre-freeze fixes pending |
+| 4 | Asymmetric critic | 2 | not started |
+| 5 | Batched rollout collector | 1–4 | not started |
+| 6 | PPO learner/checkpoints | 5 | not started |
+| 7 | Opening curriculum/PBRS | 6 | not started |
+| 8 | Build-opportunity curriculum | 6 | not started |
+| 9 | Deathtouch curriculum/tactics | 6 | not started |
+| 10 | Opponent population/promotion | 6–9 | not started |
+| 11 | Export and C++ target | 1–3, 9 | not started |
+| 12 | Held-out evaluation/submission | 10–11 | not started |
+
+Run each stage as a separate bounded task. A stage may inspect later-stage
+interfaces but should not implement them. At completion, record the commands,
+test results, benchmark results, artifacts, and any contract change directly in
+this document before starting the next stage.
+
+## Verified observation contract
+
+These rules are load-bearing. Tests should fail loudly if the engine or wire
+protocol changes.
+
+### Visibility
+
+`generals/core/game.py:get_visibility` computes the union of a 3x3
+Chebyshev-radius-one neighborhood around every currently owned cell. This
+includes the owned cell itself, four orthogonal neighbors, and four diagonal
+neighbors. Visibility is recomputed from current ownership every frame; the
+engine does not retain exploration history for the agent. Mountains do not
+occlude this dilation, and every disconnected owned cell grants its own 3x3
+visibility neighborhood. In this API, `fog_cells` means invisible now, not
+never explored.
+
+`generals/core/game.py:get_observation` then applies these rules:
+
+- Armies are exact on visible cells and zero outside visibility.
+- Every own cell is necessarily visible.
+- Own ownership, visible opponent ownership, and visible neutral ownership are
+  sent as separate masks. Outside visibility, owner is unknown.
+- Generals are present in the `generals` mask only while visible.
+- Mountains and castles are typed exactly while visible.
+- An invisible mountain or castle is marked in `structures_in_fog`.
+- `structures_in_fog` is exactly
+  `invisible & (state.mountains | state.castles)` and therefore excludes
+  generals.
+- An invisible general is included in ordinary `fog_cells`, because
+  `fog_cells = invisible & ~(state.mountains | state.castles)`.
+- Hidden plain, neutral, opponent-owned, and general cells all collapse to the
+  same ordinary fog type until visible; only the global totals distinguish
+  aggregate hidden ownership/armies.
+- Both players' total land and total army counts remain exact global scalars
+  through fog.
+
+`competition/protocol.py:encode_observation` maps those masks to wire types in
+this precedence order: plain, fog, structure-in-fog, mountain, castle,
+general. Consequently, an unseen enemy general is wire type `TYPE_FOG`, never
+`TYPE_STRUCTURE_IN_FOG`.
+
+### Turn-zero mountain inference
+
+The match runner asks both agents for an action from the initial state before
+executing any transition. Under `mode="competition"`, neutral castles are
+stripped before that first observation and no player has yet had an opportunity
+to build. Therefore, on frame zero only:
+
+```text
+type in {TYPE_MOUNTAIN, TYPE_STRUCTURE_IN_FOG} => permanent mountain
+```
+
+This recovers the complete mountain map and cannot consume the hidden enemy
+general, which is `TYPE_FOG`. Freeze this initial-mountain mask for the episode.
+
+After frame zero:
+
+```text
+TYPE_STRUCTURE_IN_FOG on an initial-mountain cell => mountain
+TYPE_STRUCTURE_IN_FOG elsewhere                  => built castle
+```
+
+A cell remembered as plain may later become a castle. Castle presence is
+monotone, while its owner and army are not. Last-seen owner/army and their ages
+must remain updateable. This inference is specific to the competition preset
+and must not be reused in a ruleset with neutral initial castles.
+
+### Existing local foundation
+
+At the time this plan was written, the worktree already contained untracked
+user work in:
+
+- `training/wire.py`
+- `training/memory.py`
+- `training/features.py`
+- `training/symmetry.py`
+- `training/policy.py`
+- `training/network.py`
+- `tests/test_memory_automaton.py`
+- `tests/test_features.py`
+- `tests/test_symmetry.py`
+- `tests/test_network.py`
+- `competition/agents/my_bot/`
+
+The plan treats these files as an implementation candidate for the early
+stages, not as disposable scaffolding. The default shell Python did not contain
+JAX or pytest, but the repository `.venv` did: the 26 focused
+memory/feature/symmetry/network tests passed there when this plan was created.
+C++ parity does not exist yet, so those passing tests validate only the JAX
+side. Passing the current actor tests does not freeze the ABI: active-masked
+pooling, fixed padded normalization, rectangular padded goldens, and the
+within-k threat feature remain explicit pre-freeze work.
+
+### Verified deployment contract
+
+The live [competition environment documentation](https://www.generals.bot/docs)
+was checked when this plan was written. The v1 gates assume:
+
+- the submission is a zip containing one agent directory;
+- `run.sh` is required and `build.sh` is optional;
+- build and runtime are offline;
+- the C++ toolchain is g++ 12.2 with C++17/20 support;
+- execution is CPU-only on one dedicated core with 2 GB RAM;
+- the first response has a 10-second allowance and later responses have a
+  150-ms allowance;
+- a late or malformed response is treated as a pass and a fault, with 50
+  faults forfeiting the game;
+- exactly one action line must be written per observation;
+- the zip is limited to 50 MB, with unpacked limits of 512 MB and 10,000 files.
+
+Recheck these values immediately before the final upload because arena
+constraints can change. The internal target is p99 end-to-end response time at
+or below 100 ms, leaving safety margin under a 150-ms limit.
+
+## Cross-cutting rules
+
+Every stage follows these rules:
+
+1. The actor consumes only a perspective-relative wire frame, persistent actor
+   memory, board dimensions, and handshake seat.
+2. Privileged state is confined to the training-only critic, reward shaping,
+   curriculum selection, and teacher targets.
+3. JAX and C++ implementations share explicit channel, scalar, action, weight,
+   and memory version numbers.
+4. A stage is complete only when its acceptance tests and stage gate pass.
+5. Training seeds and held-out evaluation seeds are disjoint and recorded.
+6. Every reported throughput excludes first-time JIT compilation unless the
+   report labels compilation separately.
+7. Every reported win rate includes draws and seat-specific results.
+8. No later stage silently changes an earlier wire/memory/action contract.
+
+### Fixed actor tensor convention
+
+Before model training, standardize this convention in every JAX and C++ path:
+
+- Actor tensors are always 21x21.
+- The real HxW rectangle comes from generated-map metadata in training and
+  from the handshake in deployment.
+- `active` marks the real rectangle; all conditional action masks exclude
+  inactive cells.
+- All non-`active` feature planes are zero outside the real rectangle. Synthetic
+  padding may remain impassable internally, but it is not presented as a real
+  discovered mountain feature.
+- D4 transforms operate on the complete padded tensor and active mask together.
+- Land fractions and per-cell aggregate means divide by `sum(active)`, not 441.
+- Distance normalization uses one explicitly frozen convention in both
+  languages; it must not depend accidentally on whether a test used an
+  unpadded tensor.
+
+This requires a small correction to the current foundation: `film_scalars`
+must receive active-map information before the feature ABI is frozen.
+
+---
+
+## Stage 0 — Reproducible environments and baselines
+
+### Objective
+
+Create separate reproducible training and submission environments, establish
+baseline correctness/performance, and pin arena constraints before model work.
+
+### Deliverables
+
+- A GPU training dependency specification containing the chosen CUDA-enabled
+  JAX build and optimizer/model dependencies.
+- A CPU test environment matching `competition/requirements.txt` where
+  applicable.
+- A command that prints JAX version, backend, GPU name, and memory.
+- A benchmark command for competition map generation and batched environment
+  stepping.
+- Baseline matchup results for the bundled scripted/reference bots.
+- A written record of the live arena limits: per-move deadline, CPU features,
+  thread limit, memory, submission size, compiler, and permitted files.
+
+### Tests and measurements
+
+- Run the repository's full test suite.
+- Run the existing memory/feature/symmetry goldens separately.
+- Verify `GeneralsEnv(mode="competition")` produces every H/W pair in 18..21,
+  no initial castles, 1200-turn truncation, and deathtouch at 800.
+- Record that 0.24–0.26 is the configured mountain density before the generator
+  carves 9–11 castle sites out of mountains and competition mode strips those
+  castles to plain. The realized playable mountain density is therefore lower;
+  training must use the preset itself rather than reconstructing the
+  distribution from the headline density.
+- Record map-generation boards/second and environment steps/second for batch
+  sizes 512, 1024, 2048, 4096, and 8192 where memory permits.
+- Build and run the reference C++ bot through `competition/matchup.py`.
+
+### Exit gate
+
+- All pre-existing tests pass in a documented environment.
+- CUDA JAX is confirmed on the 3090.
+- The C++ reference target builds from a clean directory.
+- Arena constraints are verified rather than assumed; the working latency gate
+  is set from those constraints.
+
+---
+
+## Stage 1 — Wire mirror and memory automaton
+
+### Objective
+
+Define the exact information boundary used by both JAX training and C++
+deployment.
+
+### Deliverables
+
+- `WireFrame`: the exact JAX representation of protocol type, owner, army, and
+  scalar fields.
+- `MemoryState` with:
+  - frozen complete initial-mountain mask;
+  - monotone known-castle mask;
+  - persistent discovered-enemy-general location;
+  - last-seen owner and army;
+  - turns-since-seen and ever-seen masks.
+- Reset and continuation-snapshot semantics.
+- A serialized golden-frame format that C++ tests can replay later.
+- A small version identifier embedded in checkpoints and exported models.
+
+### Required golden cases
+
+- Hidden enemy general is `TYPE_FOG`, not structure-in-fog.
+- All turn-zero mountains, visible and fogged, enter `initial_mountains`.
+- A turn-zero fog cell is not classified as a mountain.
+- Remembered plain becomes an enemy-built fogged castle.
+- A castle changes ownership without losing structure identity.
+- Enemy-general location persists after re-fogging.
+- Fogged owner/army values age without being overwritten by wire zeros.
+- Auto-reset clears all prior-episode memory.
+- Continuation snapshot/resume does not observe the snapshot frame twice.
+- All memory transitions commute with each D4 transform.
+
+### Exit gate
+
+- The JAX automaton passes all golden tests.
+- A protocol-oracle test proves the JAX `WireFrame` equals
+  `competition/protocol.py` for multi-turn random trajectories.
+- No training feature code accepts `GameState` where a `WireFrame` should be
+  required.
+
+---
+
+## Stage 2 — Features, actions, legality, and D4
+
+### Objective
+
+Freeze the actor input/output contract before implementing the network.
+
+### Spatial inputs
+
+At minimum include:
+
+- active map, current visibility, ordinary fog, and structure silhouette;
+- visible plain, complete mountains, known castles;
+- own general/castles and discovered enemy general;
+- current own/visible-opponent/visible-neutral ownership;
+- `log1p` and clipped-linear current armies;
+- remembered owner, `log1p` remembered army, staleness, never-seen;
+- build cost, legal build, affordability margin, post-build army;
+- geodesic distance to own structures, own general, and discovered enemy
+  general;
+- immediate enemy touch sources and own touch sources.
+- distance or within-k threat representation from every currently visible
+  opponent source with army at least two to our general; immediate adjacency
+  alone is not the complete requested deathtouch feature.
+
+Global scalars include turn fraction, turns remaining, production parity,
+continuous signed deathtouch countdown, active flag, seat, land/army totals
+and differences, and build availability.
+
+### Action representation
+
+Use a hierarchical distribution:
+
+```text
+P(move action) = P(move type) * P(cell, direction, split | move)
+P(build cell)  = P(build type) * P(cell | build)
+P(pass)        = P(pass type)
+```
+
+The conditional move head has eight logits per cell. The build head has one
+logit per cell. Build type is masked when no legal build exists; move type is
+masked when no legal move exists. Pass remains legal.
+
+### D4 contract
+
+- Transform planes, active mask, memory, coordinates, and direction codes
+  together.
+- Keep one transform fixed for a rollout sequence.
+- Support inverse transformation of conditional move/build log-probabilities.
+- Keep type probabilities separate from conditional spatial probabilities.
+
+### Tests
+
+- Build costs and masks match `build_castles.build_cost_grid` and engine
+  behavior for both seats.
+- Move masks match true engine passability through fog using the turn-zero
+  mountain mask.
+- Hierarchical probabilities sum to one under every availability combination.
+- Sampled actions are legal; encode/decode round trips exactly.
+- Masked reductions remain finite when a conditional action set is empty.
+- D4 plane, coordinate, direction, action, mask, and log-probability round trips
+  pass on rectangular 18x21 and 21x18 boards, including their 21x21 padded
+  active-mask forms.
+
+### Exit gate
+
+- Channel/scalar/action order is frozen and versioned.
+- Features are finite and D4-equivariant.
+- No action sampled by the policy distribution violates a known exact legality
+  rule.
+
+---
+
+## Stage 3 — Dense CNN actor
+
+### Objective
+
+Implement the deployable actor architecture and demonstrate stable forward and
+backward passes.
+
+### Locked architecture
+
+- Input projection: dense 3x3 convolution to 48 channels.
+- Six residual blocks with dilations `1, 2, 4, 1, 2, 4`.
+- Two dense 3x3 convolutions per residual block.
+- No depthwise-separable convolutions.
+- Global scalar MLP generates FiLM conditioning.
+- Active-masked mean/max global pooling is projected and broadcast into blocks
+  2, 4, and 6.
+- A 1x1 move head emits eight conditional logits per cell.
+- A 1x1 build head emits one conditional logit per cell.
+- The type MLP consumes:
+  - active-masked trunk mean and max;
+  - scalar embedding;
+  - max, mean, count, and availability summaries from masked move/build heads.
+- Type logits are not derived by log-sum-exp of site logits.
+
+Prefer deployment-simple operations: dense convolution, bias, ReLU or another
+explicitly frozen activation, addition, multiplication, masked reductions, and
+small dense layers. Avoid a normalization layer unless its measured training
+benefit justifies C++ complexity.
+
+### Tests and measurements
+
+- Shape and finite-value tests for all 16 board-size combinations.
+- Gradient finite checks under ordinary, no-move, and build-eligible batches.
+- Verify type-head build bias initializes eligible `P(build)` near 2–3%.
+- Verify the receptive field permits corner-to-corner influence.
+- Measure JAX actor inference throughput for both players inside the rollout,
+  not only isolated model calls.
+- Save a deterministic parameter/input/output fixture for later C++ parity.
+
+### Exit gate
+
+- Forward, sampling, log-probability, entropy, and gradients are stable.
+- The actor has no dependency on privileged state.
+- The architecture uses only operations accepted for the C++ inference plan.
+
+---
+
+## Stage 4 — Asymmetric centralized critic
+
+### Objective
+
+Reduce fog-induced variance without increasing deployment cost.
+
+### Deliverables
+
+- A separate critic network with no exported weights.
+- Full-state channels for true armies, ownership, generals, castles,
+  mountains, passability, and time.
+- Both actors' memory states, because continuation value depends on what each
+  actor believes as well as the physical state.
+- Learner seat and opponent/checkpoint context where needed.
+- A full-game value head and a separate opening auxiliary-value head.
+- Optional zero-sum consistency loss between opposite perspectives.
+
+The critic must not share a fog-limited trunk that prevents it from using its
+privileged information. Conversely, no privileged critic channel may enter the
+actor or exported feature fixture.
+
+### Tests
+
+- Actor outputs are unchanged when hidden true state changes but the actor's
+  wire frame and memory do not.
+- Critic outputs may change under that same hidden-state change.
+- Perspective/seat transformations produce the expected reward sign.
+- Terminal targets are exact and opening/full-game heads are independently
+  addressable.
+
+### Exit gate
+
+- The critic trains on synthetic trajectories and reduces value loss below a
+  fog-only critic baseline.
+- An interface-level test prevents passing `GameState` to the actor.
+
+---
+
+## Stage 5 — Batched rollout collector
+
+### Objective
+
+Run competition-correct self-play end to end on the GPU with correct memory,
+reset, truncation, and D4 behavior.
+
+### Deliverables
+
+- One `jax.jit`-compiled rollout chunk using `vmap` over games and `lax.scan`
+  over time.
+- Both player observations, actor memories, actions, behavior log-probabilities,
+  rewards, values, and reset state carried on device.
+- Pre-generated competition map pools covering all 16 H/W combinations.
+- Per-environment D4 transform held constant for the complete sequence.
+- Correct handling of `TimeStep.last_state` for truncation bootstrap before
+  auto-reset.
+- Correct memory associated with the pre-reset last state; reset observations
+  must initialize new memory rather than age old memory.
+- Rollout state snapshots capable of resuming genuine build/deathtouch/hard
+  continuations.
+
+### Correctness tests
+
+- A small jitted rollout matches a non-jitted Python reference step for step.
+- Fixed seeds reproduce states, actions, rewards, and memories.
+- Mixed terminated/truncated/ongoing batches reset only the correct elements.
+- True termination bootstraps zero.
+- Configured truncation uses the intended `last_state` value path.
+- No stale actor memory crosses an episode boundary.
+- No host callback or per-step synchronization appears in the hot scan.
+
+### Performance sweep
+
+Benchmark environment counts 512 through 8192 and rollout lengths 32, 64, and
+128. Record:
+
+- environment steps/second;
+- completed games/hour;
+- actor inference share;
+- peak VRAM;
+- average episode length;
+- first compile time separately.
+
+### Exit gate
+
+- The collector is bit-reproducible for a fixed seed.
+- Correctness matches the reference loop.
+- A batch/sequence configuration is selected from measured 3090 throughput,
+  not guesswork.
+
+---
+
+## Stage 6 — PPO learner and checkpointing
+
+### Objective
+
+Train the hierarchical actor and asymmetric critic stably from collected
+trajectories.
+
+### Deliverables
+
+- Correct GAE over terminated, truncated, and continuation boundaries.
+- Per-training-batch advantage normalization.
+- PPO clipped policy objective using exact hierarchical behavior log-probs.
+- Centralized critic loss and optional clipped value loss.
+- Separate entropy coefficients for type, move site, and build site.
+- Build probability-floor penalty applied only when a build is legal.
+- Gradient clipping, learning-rate schedule, mixed-precision policy, and
+  float32 reductions/losses.
+- Checkpoints containing actor, critic, optimizer, RNG, curriculum state,
+  opponent archive metadata, channel version, and model version.
+- Resume tests proving the next update is identical after save/load.
+
+### Initial build exploration
+
+- Initialize the eligible build-type bias near 2–3%.
+- Use the penalty form, not behavior-distribution blending:
+
+```text
+L_floor = lambda * eligible * max(0, log(p_min) - log(P(build)))^2
+```
+
+- Track eligible-state frequency separately from selected-build frequency.
+
+### Exit gate
+
+- A short deterministic training run improves against its initialization.
+- Resume is deterministic within documented numeric tolerance.
+- PPO diagnostics show finite KL, entropy, clip fraction, value loss, and
+  gradients.
+
+---
+
+## Stage 7 — Opening curriculum and potential-based shaping
+
+### Objective
+
+Perfect reusable early expansion behavior without creating an opening book or
+changing the final win/loss objective.
+
+### Deliverables
+
+- A shared simulator-side `ever_contact`/contact-turn event: either player has
+  observed the other.
+- A time- and contact-dependent zero-sum potential:
+
+```text
+Phi_i(s,t) = w(t, shared_contact) * alpha
+             * (land_i - land_j) / playable_cells
+r'_i       = r_i + gamma * Phi_i(s',t+1) - Phi_i(s,t)
+Phi_j      = -Phi_i
+```
+
+- Smooth time decay, with contact accelerating the shared decay.
+- Opening-only 80–100 turn episodes with a distinct opening score and distinct
+  auxiliary-value head.
+- A curriculum schedule that transitions from opening-heavy batches to full
+  games and eventually keeps only low-strength PBRS.
+
+### Tests and metrics
+
+- Per-step shaped rewards are zero-sum.
+- Discounted shaped returns telescope to the intended boundary term.
+- Both players use the same contact event and weight.
+- Opening/full-game phase changes do not reuse a miscalibrated value target.
+- Track land at turns 25/50/75/100, new cells per move, pass rate, reinforcement
+  loops, and expansion performance over topology buckets.
+
+### Exit gate
+
+- The actor materially exceeds bundled expansion baselines on held-out openings
+  across all dimensions and D4 orientations.
+- Full-game fine-tuning does not catastrophically erase opening performance.
+
+---
+
+## Stage 8 — Build-opportunity curriculum
+
+### Objective
+
+Ensure the actor sees enough genuine affordable-build decisions to learn when
+and where castles are valuable without rewarding castle spam.
+
+### Deliverables
+
+- A continuation reservoir containing genuine rollout states with at least one
+  legal build, including both actors' memories and rollout context.
+- Optional temporary funneling policies used only to seed the first reservoir.
+- A training mixture that initially devotes roughly 10–20% of batches to build
+  opportunities and decays as natural eligibility rises.
+- Build-specific diagnostics:
+  - eligible states;
+  - build type probability;
+  - selected and successfully executed builds;
+  - cost and post-build army;
+  - survival/capture time;
+  - production accumulated;
+  - outcome conditioned on build timing and site features.
+
+Do not add a permanent direct reward for constructing a castle. Let PPO learn
+the strategic value from outcomes, aided by the exploration floor and state
+coverage.
+
+### Tests
+
+- Every continuation is reachable from a real competition trajectory.
+- Snapshot memory resumes without double-observation or fog-age drift.
+- Build actions exactly match engine pricing and pre-move resolution.
+- The floor does not apply when build is unavailable.
+- Site entropy and type entropy are logged independently.
+
+### Exit gate
+
+- Eligible build states no longer have collapsed near-zero build probability.
+- The policy builds selectively rather than at every affordable opportunity.
+- A held-out full-game evaluation beats or matches a no-build ablation with
+  confidence intervals reported.
+
+Paired counterfactual build rollouts are deliberately deferred until after v1.
+When added, regenerate their current-policy targets continuously and keep the
+auxiliary loss modest.
+
+---
+
+## Stage 9 — Deathtouch curriculum and tactical resolver
+
+### Objective
+
+Learn the turn-800 perimeter-control regime and guarantee exact handling of
+immediate tactical cases at deployment.
+
+### Learned-policy deliverables
+
+- Continuous signed countdown and active flag through FiLM.
+- Discovered-enemy-general distance plane.
+- Immediate `army >= 2` touch-source planes.
+- Geodesic threat/control fields around both generals.
+- A continuation reservoir concentrated around turns 750–850, sourced from
+  genuine trajectories and mixed with ordinary full games.
+- Metrics split into pre-800, transition, and post-800 regimes.
+
+### Exact tactical layer
+
+Implement a JAX/Python oracle first and port it to C++ later. Enumerate locally
+known joint tactical actions and rank own actions by worst-case outcome:
+
+```text
+forced win > survive with game continuing > forced draw > forced loss
+```
+
+Do not implement unconditional "always touch." A touch is preferred when it
+secures the best available outcome, but a third-cell forced defense may turn a
+mutual-touch draw into survival. The layer must account for:
+
+- touch validity independent of defending-general army;
+- chase-before-touch defense;
+- source capture versus source left with at least two armies;
+- head-on general defense and exact army/seat tie;
+- both touch on one tick yielding a draw;
+- mutual general capture yielding a draw before and after turn 800;
+- build actions being rewritten to passes before deathtouch evaluation.
+
+### Tests
+
+- Mirror every existing `tests/test_deathtouch.py` and move-order edge case at
+  the tactical-layer boundary.
+- Add turn-799/turn-800 pairs.
+- Exhaustively enumerate small local army configurations and compare tactical
+  predictions with the engine transition.
+- Verify both seats in exact ties.
+- Verify the rule layer never emits an illegal action.
+
+### Exit gate
+
+- Zero mismatches against the engine on the exhaustive/local generated suite.
+- The trained policy plus resolver substantially outperforms the policy-only
+  ablation on held-out 750–900 continuations.
+
+---
+
+## Stage 10 — Opponent population, hard-state mining, and promotion
+
+### Objective
+
+Avoid self-play cycles and make each promoted actor robust beyond its latest
+mirror opponent.
+
+### Initial opponent mixture
+
+- Approximately 65% latest self.
+- Approximately 25% historical checkpoints, prioritized by current matchup
+  win rate or PFSP-style difficulty.
+- Approximately 10% scripted/reference opponents.
+
+Opponent mixture is independent of the episode-source mixture. For efficient
+JAX execution, group environments by opponent weights rather than requiring a
+different parameter set for every environment.
+
+### Deliverables
+
+- An archive of at least 8–16 champion/exploiter checkpoints.
+- A matchup matrix with win/loss/draw and both seats.
+- Hard-seed and failure-continuation reservoirs.
+- Candidate promotion gates against latest self, archive, scripts, and a frozen
+  held-out seed set.
+- Optional frozen-champion best-response exploiter runs after the stable v1
+  loop exists.
+
+### Exit gate
+
+- A candidate cannot be promoted solely by beating the latest policy.
+- No material regression against any protected baseline without an explicit
+  decision.
+- Promotion reports confidence intervals and seat-specific performance.
+
+---
+
+## Stage 11 — Export and C++ inference target
+
+### Objective
+
+Produce a self-contained CPU agent whose decisions match JAX and which obeys
+the arena protocol and deadline.
+
+### Target layout
+
+Create a dedicated C++ target, separate from the Python starter, for example:
+
+```text
+competition/agents/my_bot_cpp/
+  main.cpp
+  agent.hpp
+  memory.hpp
+  features.hpp
+  model.hpp
+  tactical.hpp
+  weights.bin or generated_weights.hpp
+  build.sh
+  run.sh
+```
+
+### Deliverables
+
+- C++ wire parser using only the handshake and per-turn integer frames.
+- The identical memory automaton and feature ordering.
+- Dense-convolution inference, FiLM, global broadcast, hierarchical heads,
+  finite masks, and action decode.
+- The deathtouch/mutual-capture tactical layer.
+- A versioned export format with shape, channel, scalar, model, and checksum
+  metadata.
+- Float32 inference first; optimize or quantize only after parity is established.
+- Weight loading and checksum validation before the first action, with a safe
+  legal heuristic fallback rather than a crash if loading fails.
+- Optional eight-way D4 ensemble. Average inverse-transformed conditional
+  log-probabilities and type log-probabilities separately.
+- No stdout output except exactly one action line per observation; diagnostics
+  go to stderr or are disabled.
+
+### Parity tests
+
+- Replay recorded wire frames through JAX and C++ memory/features.
+- Compare every feature plane and scalar.
+- Compare each layer or selected intermediate tensors on a fixed fixture.
+- Compare type, move, and build log-probabilities within a frozen tolerance.
+- Require identical final actions outside declared near-tie tolerance.
+- Compare tactical overrides exactly.
+- Test 18x18 through 21x21 rectangles and all D4 transforms.
+
+### Performance tests
+
+- Build with the exact arena compiler/flags from a clean copy.
+- Pin to one CPU core if the arena does so.
+- Measure median, p95, p99, and maximum latency over realistic 1200-turn frame
+  sequences.
+- Measure both one-pass and eight-way ensemble modes.
+- Include wire parsing, memory, features, inference, tactical checks, and flush
+  in the latency measurement.
+- Keep the ensemble only if the full path remains comfortably below the
+  verified deadline.
+- Add a submission-fidelity harness: unlike local `matchup.py`, it must enforce
+  the first/later response deadlines, malformed/stale-line behavior, fault
+  counting, crash handling, and exactly-one-reply-per-frame semantics.
+
+### Exit gate
+
+- Clean C++17 build with no Python/JAX/runtime-library dependency.
+- JAX/C++ golden parity passes.
+- Zero protocol failures, hangs, NaNs, or illegal actions in stress matches.
+- Full-path p99 latency has explicit safety margin under the arena deadline.
+
+---
+
+## Stage 12 — Held-out evaluation and submission rehearsal
+
+### Objective
+
+Select and package a viable v1 champion based on reproducible evidence.
+
+### Evaluation protocol
+
+- Use held-out seeds never used for training, curricula, hard mining, or model
+  selection.
+- For every seed/opponent, play the candidate as both player 0 and player 1.
+- Report wins, losses, draws, average turns, seat split, map dimensions, and
+  bootstrap/Wilson or exact binomial confidence intervals as appropriate.
+- Evaluate against:
+  - every bundled scripted/reference bot;
+  - latest self and protected checkpoints;
+  - selected exploiters/hard opponents;
+  - actor ablations: no build, no tactical layer, no ensemble.
+- Use fast JAX evaluation for large statistical samples, followed by a
+  substantial exact C++ subprocess suite to catch export/runtime bugs.
+
+### Submission rehearsal
+
+- Copy only the intended submission directory to a clean temporary directory.
+- Build it using the arena command and environment.
+- Run complete 1200-turn games under a watchdog at the arena deadline.
+- Verify executable permissions and relative paths in `build.sh`/`run.sh`.
+- Confirm EOF exits cleanly and every frame is flushed exactly once.
+- Confirm package/model size limits.
+- Record actor checkpoint hash, exported-weight hash, source commit, feature
+  version, model version, compiler, and benchmark output.
+
+### Final v1 gate
+
+V1 is ready to submit when:
+
+- all correctness and parity suites pass from a clean environment;
+- the C++ target builds and completes stress matches without protocol errors;
+- p99 end-to-end latency has a documented safety margin;
+- paired-seat held-out evaluation beats the selected minimum baseline suite;
+- the exact artifact to upload is frozen and checksummed.
+
+## Post-v1 priorities
+
+After the first real arena result, use the external failures to prioritize:
+
+1. Paired counterfactual build rollouts and a continuously refreshed build
+   advantage auxiliary head.
+2. Frozen-champion exploiters and richer PFSP sampling.
+3. Hard-map topology mining and CVaR-style objectives.
+4. Int8 or other inference optimization only if latency blocks a larger actor
+   or the eight-way ensemble.
+5. Architecture scaling based on measured CPU headroom and arena matchups.
