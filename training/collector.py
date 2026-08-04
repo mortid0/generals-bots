@@ -33,6 +33,7 @@ import numpy as np
 from generals.core import game
 from generals.core.env import GeneralsEnv
 from generals.core.game import GameState
+from training import build_tracking as BT
 from training import critic as C
 from training import critic_features as CF
 from training import curriculum as CU
@@ -44,8 +45,8 @@ from training import symmetry as S
 from training import wire as W
 
 
-COLLECTOR_STATE_VERSION = 3
-SNAPSHOT_VERSION = 3
+COLLECTOR_STATE_VERSION = 4
+SNAPSHOT_VERSION = 4
 NUM_PLAYERS = 2
 TRUNCATION_BOOTSTRAP_CAPACITY = 32
 ACTOR_PARAMS_SHARED = "shared"
@@ -107,6 +108,7 @@ class CollectorState(NamedTuple):
     opening_episode: jnp.ndarray
     episode_horizon: jnp.ndarray
     episode_pbrs_scale: jnp.ndarray
+    build_tracker: BT.BuildTracker
 
 
 class RolloutStep(NamedTuple):
@@ -135,6 +137,7 @@ class RolloutStep(NamedTuple):
     new_cells: jnp.ndarray
     reinforcement_moves: jnp.ndarray
     active_mountain_count: jnp.ndarray
+    builds: BT.BuildStep
     values: C.CriticOutputs
     bootstrap_values: C.CriticOutputs
     terminated: jnp.ndarray
@@ -170,6 +173,7 @@ class _ScannedStep(NamedTuple):
     new_cells: jnp.ndarray
     reinforcement_moves: jnp.ndarray
     active_mountain_count: jnp.ndarray
+    builds: BT.BuildStep
     values: C.CriticOutputs
     truncation_values: C.CriticOutputs
     terminated: jnp.ndarray
@@ -528,6 +532,7 @@ def _validate_collector_state(state: CollectorState) -> int:
             raise ValueError(
                 "collector episode_pbrs_scale must be finite and nonnegative"
             )
+    BT.validate_tracker(state.build_tracker, batch_size)
     return batch_size
 
 
@@ -638,6 +643,7 @@ def initialize_from_pool(
         episode_pbrs_scale=jnp.full(
             (num_envs,), active_runtime.pbrs_scale, dtype=jnp.float32
         ),
+        build_tracker=BT.init_tracker(num_envs),
     )
     _validate_collector_state(collector_state)
     return collector_state
@@ -1082,6 +1088,13 @@ def collector_step(
     actor_inputs = jax.vmap(_transform_spatial_dynamic)(
         actor_inputs, state.symmetries
     )
+    build_eligible = jnp.any(actor_inputs.build_mask, axis=(-2, -1))
+    legal_build_count = jnp.sum(
+        actor_inputs.build_mask, axis=(-2, -1), dtype=jnp.int32
+    )
+    if not env.build_castles:
+        build_eligible = jnp.zeros_like(build_eligible)
+        legal_build_count = jnp.zeros_like(legal_build_count)
 
     split_keys = jax.vmap(lambda key: jrandom.split(key, 5))(state.rng_keys)
     next_rng_keys = split_keys[:, 0]
@@ -1139,6 +1152,31 @@ def collector_step(
         runtime,
     )
     successor_contacts = curriculum_transition.successor_contacts
+    next_build_tracker, build_steps = jax.vmap(
+        lambda tracker, current, successor, player_actions, eligible, count,
+        did_reset, did_terminate, winner: BT.update_one_game(
+            tracker,
+            current,
+            successor,
+            player_actions,
+            eligible,
+            count,
+            did_reset,
+            did_terminate,
+            winner,
+            build_enabled=env.build_castles,
+        )
+    )(
+        state.build_tracker,
+        state.game_state,
+        timestep.last_state,
+        env_actions,
+        build_eligible,
+        legal_build_count,
+        reset,
+        timestep.terminated,
+        timestep.info.winner,
+    )
 
     # Only full-game truncations need the old episode's post-action value.
     # Opening cutoffs are task terminals carrying their own land score and
@@ -1299,6 +1337,7 @@ def collector_step(
             jnp.asarray(runtime.pbrs_scale, dtype=jnp.float32),
             state.episode_pbrs_scale,
         ),
+        build_tracker=next_build_tracker,
     )
     scanned = _ScannedStep(
         game_state=state.game_state,
@@ -1324,6 +1363,7 @@ def collector_step(
         new_cells=curriculum_transition.new_cells,
         reinforcement_moves=curriculum_transition.reinforcement_moves,
         active_mountain_count=curriculum_transition.active_mountain_count,
+        builds=build_steps,
         values=values,
         truncation_values=truncation_values,
         terminated=timestep.terminated,
@@ -1386,6 +1426,7 @@ def _finish_chunk(
         new_cells=scanned.new_cells,
         reinforcement_moves=scanned.reinforcement_moves,
         active_mountain_count=scanned.active_mountain_count,
+        builds=scanned.builds,
         values=scanned.values,
         bootstrap_values=bootstrap_values,
         terminated=scanned.terminated,
@@ -1535,6 +1576,13 @@ def _reference_step(
     actor_inputs = jax.vmap(_transform_spatial_dynamic)(
         actor_inputs, state.symmetries
     )
+    build_eligible = jnp.any(actor_inputs.build_mask, axis=(-2, -1))
+    legal_build_count = jnp.sum(
+        actor_inputs.build_mask, axis=(-2, -1), dtype=jnp.int32
+    )
+    if not env.build_castles:
+        build_eligible = jnp.zeros_like(build_eligible)
+        legal_build_count = jnp.zeros_like(legal_build_count)
 
     split_keys = jax.vmap(lambda key: jrandom.split(key, 5))(state.rng_keys)
     next_rng_keys = split_keys[:, 0]
@@ -1585,6 +1633,31 @@ def _reference_step(
         runtime,
     )
     successor_contacts = curriculum_transition.successor_contacts
+    next_build_tracker, build_steps = jax.vmap(
+        lambda tracker, current, successor, player_actions, eligible, count,
+        did_reset, did_terminate, winner: BT.update_one_game(
+            tracker,
+            current,
+            successor,
+            player_actions,
+            eligible,
+            count,
+            did_reset,
+            did_terminate,
+            winner,
+            build_enabled=env.build_castles,
+        )
+    )(
+        state.build_tracker,
+        state.game_state,
+        timestep.last_state,
+        env_actions,
+        build_eligible,
+        legal_build_count,
+        reset,
+        timestep.terminated,
+        timestep.info.winner,
+    )
 
     last_observations = W.encode_wire(_observe_both(timestep.last_state))
     last_memories = M.update(current_memories, last_observations)
@@ -1682,6 +1755,7 @@ def _reference_step(
             jnp.asarray(runtime.pbrs_scale, dtype=jnp.float32),
             state.episode_pbrs_scale,
         ),
+        build_tracker=next_build_tracker,
     )
     scanned = _ScannedStep(
         game_state=state.game_state,
@@ -1707,6 +1781,7 @@ def _reference_step(
         new_cells=curriculum_transition.new_cells,
         reinforcement_moves=curriculum_transition.reinforcement_moves,
         active_mountain_count=curriculum_transition.active_mountain_count,
+        builds=build_steps,
         values=values,
         truncation_values=truncation_values,
         terminated=timestep.terminated,

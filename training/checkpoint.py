@@ -1,4 +1,4 @@
-"""Portable, fail-closed Stage 6 learner checkpoints.
+"""Portable, fail-closed learner checkpoints through Stage 8.
 
 One checkpoint is one atomically replaced ZIP file.  The outer container owns
 the learner, optimizer, reset-pool, configuration, run provenance, curriculum, and opponent
@@ -30,6 +30,8 @@ import numpy as np
 
 from generals.core.env import GeneralsEnv
 from generals.core.game import GameState
+from training import build_reservoir as BR
+from training import build_tracking as BT
 from training import collector as R
 from training import collector_persistence as CP
 from training import critic as C
@@ -44,11 +46,12 @@ from training import wire as W
 
 
 FORMAT_NAME = "generals-bots.learner-checkpoint"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 RUN_PROVENANCE_VERSION = 1
 _MANIFEST_MEMBER = "manifest.json"
 _MANIFEST_DIGEST_MEMBER = "manifest.sha256"
 _COLLECTOR_MEMBER = "collector.snapshot"
+_BUILD_RESERVOIR_MEMBER = "build_reservoir.snapshot"
 _MAX_ARRAY_DIMENSION = (1 << 31) - 1
 _MAX_LEAF_NBYTES = (1 << 63) - 1
 _FINITE_LEARNER_TREE_PREFIXES = (
@@ -163,6 +166,7 @@ class CheckpointBundle:
     run_provenance: RunProvenance
     curriculum_state: Any
     opponent_archive_metadata: Any
+    build_reservoir: BR.BuildReservoir | None = None
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -290,6 +294,9 @@ def _versions() -> dict[str, int]:
         "critic_model_version": C.CRITIC_MODEL_VERSION,
         "critic_initialization_version": C.CRITIC_INITIALIZATION_VERSION,
         "curriculum_version": CU.CURRICULUM_VERSION,
+        "build_curriculum_version": BR.BUILD_CURRICULUM_VERSION,
+        "build_reservoir_version": BR.BUILD_RESERVOIR_VERSION,
+        "build_tracker_version": BT.BUILD_TRACKER_VERSION,
         "collector_state_version": R.COLLECTOR_STATE_VERSION,
         "collector_snapshot_version": R.SNAPSHOT_VERSION,
         "collector_persistence_format_version": CP.FORMAT_VERSION,
@@ -794,6 +801,35 @@ def _collector_descriptor(payload: bytes) -> dict[str, Any]:
     }
 
 
+def _file_nbytes_and_sha256(path: Path) -> tuple[int, str]:
+    """Hash a sidecar incrementally without retaining another full copy."""
+    digest = hashlib.sha256()
+    nbytes = 0
+    with path.open("rb") as handle:
+        while payload := handle.read(1024 * 1024):
+            digest.update(payload)
+            nbytes += len(payload)
+    return nbytes, digest.hexdigest()
+
+
+def _build_reservoir_descriptor(
+    reservoir: BR.BuildReservoir,
+    *,
+    nbytes: int = 0,
+    sha256: str | None = None,
+) -> dict[str, Any]:
+    has_snapshot = reservoir.snapshot is not None
+    return {
+        "version": BR.BUILD_RESERVOIR_VERSION,
+        "eligible_seen": reservoir.eligible_seen,
+        "injected_lanes": reservoir.injected_lanes,
+        "discarded_attributions": reservoir.discarded_attributions,
+        "member": _BUILD_RESERVOIR_MEMBER if has_snapshot else None,
+        "nbytes": nbytes,
+        "sha256": sha256,
+    }
+
+
 def save_checkpoint(
     path: str | os.PathLike,
     learner_state: L.LearnerState,
@@ -805,6 +841,7 @@ def save_checkpoint(
     curriculum_state: Any,
     opponent_archive_metadata: Any,
     *,
+    build_reservoir: BR.BuildReservoir | None = None,
     replacement_guard: Callable[[Path], ContextManager[Any]] | None = None,
 ) -> None:
     """Atomically save a complete update-boundary continuation."""
@@ -821,6 +858,7 @@ def save_checkpoint(
         curriculum_state, "curriculum_state"
     )
     CU.config_from_curriculum_state(curriculum_metadata)
+    build_config = BR.config_from_curriculum_state(curriculum_metadata)
     archive_metadata = _validate_json_metadata(
         opponent_archive_metadata, "opponent_archive_metadata"
     )
@@ -830,6 +868,17 @@ def save_checkpoint(
     # Constructing the snapshot here guarantees current collector versions and
     # binds this exact pool and environment before any checkpoint is committed.
     saved_collector = R.snapshot(collector_state, pool, env)
+    if build_config is None:
+        if build_reservoir is not None:
+            raise ValueError(
+                "a build reservoir requires Stage 8 curriculum metadata"
+            )
+    else:
+        if not isinstance(build_reservoir, BR.BuildReservoir):
+            raise TypeError(
+                "Stage 8 checkpoints require a BuildReservoir"
+            )
+        BR.validate_reservoir(build_reservoir, build_config, pool, env)
 
     destination = Path(path)
     if destination.name in ("", ".", ".."):
@@ -837,6 +886,7 @@ def save_checkpoint(
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
     sidecar: Path | None = None
+    reservoir_sidecar: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             prefix=f".{destination.name}.collector.",
@@ -848,6 +898,21 @@ def save_checkpoint(
         CP.save_snapshot(sidecar, saved_collector)
         collector_payload = sidecar.read_bytes()
 
+        reservoir_nbytes = 0
+        reservoir_sha256: str | None = None
+        if build_reservoir is not None and build_reservoir.snapshot is not None:
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{destination.name}.build-reservoir.",
+                suffix=".snapshot",
+                dir=destination.parent,
+                delete=False,
+            ) as handle:
+                reservoir_sidecar = Path(handle.name)
+            CP.save_snapshot(reservoir_sidecar, build_reservoir.snapshot)
+            reservoir_nbytes, reservoir_sha256 = _file_nbytes_and_sha256(
+                reservoir_sidecar
+            )
+
         manifest = {
             "format": FORMAT_NAME,
             "format_version": FORMAT_VERSION,
@@ -858,6 +923,15 @@ def save_checkpoint(
             "opponent_archive_metadata": archive_metadata,
             "environment": environment_metadata,
             "collector": _collector_descriptor(collector_payload),
+            "build_reservoir": (
+                None
+                if build_reservoir is None
+                else _build_reservoir_descriptor(
+                    build_reservoir,
+                    nbytes=reservoir_nbytes,
+                    sha256=reservoir_sha256,
+                )
+            ),
             "leaves": entries,
         }
         manifest_payload = _json_bytes(manifest)
@@ -878,6 +952,12 @@ def save_checkpoint(
             archive.writestr(_MANIFEST_MEMBER, manifest_payload)
             archive.writestr(_MANIFEST_DIGEST_MEMBER, manifest_digest)
             archive.writestr(_COLLECTOR_MEMBER, collector_payload)
+            if reservoir_sidecar is not None:
+                archive.write(
+                    reservoir_sidecar,
+                    arcname=_BUILD_RESERVOIR_MEMBER,
+                    compress_type=zipfile.ZIP_STORED,
+                )
             for member, payload in payloads:
                 archive.writestr(member, payload)
         _fsync(temporary)
@@ -891,7 +971,7 @@ def save_checkpoint(
             temporary = None
         _fsync(destination.parent)
     finally:
-        for artifact in (temporary, sidecar):
+        for artifact in (temporary, sidecar, reservoir_sidecar):
             if artifact is not None:
                 try:
                     artifact.unlink()
@@ -944,6 +1024,7 @@ def _validate_manifest(manifest: Any) -> None:
         "opponent_archive_metadata",
         "environment",
         "collector",
+        "build_reservoir",
         "leaves",
     )
     _require_exact_keys(manifest, root_fields, "manifest")
@@ -966,6 +1047,17 @@ def _validate_manifest(manifest: Any) -> None:
             manifest["curriculum_state"], "checkpoint curriculum_state"
         )
         CU.config_from_curriculum_state(manifest["curriculum_state"])
+        build_config = BR.config_from_curriculum_state(
+            manifest["curriculum_state"]
+        )
+        if build_config is None and manifest["build_reservoir"] is not None:
+            raise ValueError(
+                "checkpoint build reservoir requires Stage 8 curriculum metadata"
+            )
+        if build_config is not None and manifest["build_reservoir"] is None:
+            raise ValueError(
+                "Stage 8 checkpoint is missing its build reservoir"
+            )
         _validate_json_metadata(
             manifest["opponent_archive_metadata"],
             "checkpoint opponent_archive_metadata",
@@ -1006,6 +1098,112 @@ def _validate_collector_member(
     if hashlib.sha256(payload).hexdigest() != digest:
         raise CheckpointFormatError("checkpoint collector checksum mismatch")
     return payload
+
+
+def _validate_build_reservoir_member(
+    archive: zipfile.ZipFile,
+    value: Any,
+) -> tuple[bytes | None, int, int, int]:
+    descriptor = _require_exact_keys(
+        value,
+        (
+            "version",
+            "eligible_seen",
+            "injected_lanes",
+            "discarded_attributions",
+            "member",
+            "nbytes",
+            "sha256",
+        ),
+        "build reservoir descriptor",
+    )
+    version = _require_int(
+        descriptor["version"], "build reservoir version"
+    )
+    if version != BR.BUILD_RESERVOIR_VERSION:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir version mismatch: "
+            f"got {version}, expected {BR.BUILD_RESERVOIR_VERSION}"
+        )
+    eligible_seen = _require_int(
+        descriptor["eligible_seen"], "build reservoir eligible_seen"
+    )
+    injected_lanes = _require_int(
+        descriptor["injected_lanes"], "build reservoir injected_lanes"
+    )
+    discarded_attributions = _require_int(
+        descriptor["discarded_attributions"],
+        "build reservoir discarded_attributions",
+    )
+    for name, counter in (
+        ("eligible_seen", eligible_seen),
+        ("injected_lanes", injected_lanes),
+        ("discarded_attributions", discarded_attributions),
+    ):
+        if not 0 <= counter < (1 << 64):
+            raise CheckpointFormatError(
+                f"checkpoint build reservoir {name} must be a uint64"
+            )
+
+    member = descriptor["member"]
+    nbytes = _require_int(
+        descriptor["nbytes"], "build reservoir byte count"
+    )
+    digest = descriptor["sha256"]
+    if member is None:
+        if (
+            nbytes != 0
+            or digest is not None
+            or eligible_seen != 0
+            or injected_lanes != 0
+            or discarded_attributions != 0
+        ):
+            raise CheckpointFormatError(
+                "checkpoint empty build reservoir descriptor is invalid"
+            )
+        return None, eligible_seen, injected_lanes, discarded_attributions
+    if member != _BUILD_RESERVOIR_MEMBER:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir member name is invalid"
+        )
+    if nbytes < 0:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir byte count is negative"
+        )
+    if type(digest) is not str or len(digest) != 64:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir checksum is invalid"
+        )
+    try:
+        int(digest, 16)
+        info = archive.getinfo(_BUILD_RESERVOIR_MEMBER)
+    except ValueError as error:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir checksum is invalid"
+        ) from error
+    except KeyError as error:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir member is missing"
+        ) from error
+    if info.compress_type != zipfile.ZIP_STORED:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir member must be stored"
+        )
+    if info.file_size != nbytes:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir byte count mismatch"
+        )
+    payload = archive.read(_BUILD_RESERVOIR_MEMBER)
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise CheckpointFormatError(
+            "checkpoint build reservoir checksum mismatch"
+        )
+    return (
+        payload,
+        eligible_seen,
+        injected_lanes,
+        discarded_attributions,
+    )
 
 
 def _validate_dimensions(value: Any, context: str) -> tuple[int, ...]:
@@ -1377,11 +1575,13 @@ def _load_config(value: Any) -> L.PPOConfig:
     return config
 
 
-def _load_collector_snapshot(payload: bytes) -> R.CollectorSnapshot:
+def _load_collector_snapshot(
+    payload: bytes, *, context: str = "collector"
+) -> R.CollectorSnapshot:
     sidecar: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            prefix="generals-bots-checkpoint-collector.",
+            prefix=f"generals-bots-checkpoint-{context.replace(' ', '-')}.",
             suffix=".snapshot",
             delete=False,
         ) as handle:
@@ -1391,7 +1591,7 @@ def _load_collector_snapshot(payload: bytes) -> R.CollectorSnapshot:
             return CP.load_snapshot(sidecar)
         except (CP.SnapshotFormatError, TypeError, ValueError) as error:
             raise CheckpointFormatError(
-                f"checkpoint collector snapshot is invalid: {error}"
+                f"checkpoint {context} snapshot is invalid: {error}"
             ) from error
     finally:
         if sidecar is not None:
@@ -1410,9 +1610,27 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
             collector_payload = _validate_collector_member(
                 archive, manifest["collector"]
             )
+            build_payload: bytes | None = None
+            build_counters: tuple[int, int, int] | None = None
+            if manifest["build_reservoir"] is not None:
+                (
+                    build_payload,
+                    eligible_seen,
+                    injected_lanes,
+                    discarded_attributions,
+                ) = _validate_build_reservoir_member(
+                    archive, manifest["build_reservoir"]
+                )
+                build_counters = (
+                    eligible_seen,
+                    injected_lanes,
+                    discarded_attributions,
+                )
             learner_state, pool, expected_members = _decode_leaves(
                 archive, manifest["leaves"]
             )
+            if build_payload is not None:
+                expected_members.add(_BUILD_RESERVOIR_MEMBER)
             if set(archive_names) != expected_members:
                 actual_members = set(archive_names)
                 raise CheckpointFormatError(
@@ -1432,6 +1650,37 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
         raise CheckpointFormatError(
             f"checkpoint collector resume validation failed: {error}"
         ) from error
+    build_reservoir = None
+    if build_counters is not None:
+        build_snapshot = (
+            None
+            if build_payload is None
+            else _load_collector_snapshot(
+                build_payload, context="build reservoir"
+            )
+        )
+        try:
+            build_reservoir = BR.BuildReservoir(
+                snapshot=build_snapshot,
+                eligible_seen=build_counters[0],
+                injected_lanes=build_counters[1],
+                discarded_attributions=build_counters[2],
+            )
+            build_config = BR.config_from_curriculum_state(
+                manifest["curriculum_state"]
+            )
+            if build_config is None:
+                raise ValueError(
+                    "build reservoir requires Stage 8 curriculum metadata"
+                )
+            BR.validate_reservoir(
+                build_reservoir, build_config, pool, env
+            )
+        except (TypeError, ValueError) as error:
+            raise CheckpointFormatError(
+                "checkpoint build reservoir validation failed: "
+                f"{error}"
+            ) from error
     return CheckpointBundle(
         learner_state=learner_state,
         collector_state=collector_state,
@@ -1441,4 +1690,5 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
         run_provenance=_load_run_provenance(manifest["run_provenance"]),
         curriculum_state=manifest["curriculum_state"],
         opponent_archive_metadata=manifest["opponent_archive_metadata"],
+        build_reservoir=build_reservoir,
     )

@@ -428,6 +428,7 @@ def advance_collector_state(
         episode_pbrs_scale=jnp.where(
             reset, jnp.float32(0.0), state.episode_pbrs_scale
         ),
+        build_tracker=state.build_tracker,
     )
     return next_state, reset, completed_lengths
 

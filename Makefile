@@ -1,7 +1,7 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
-.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5 test-stage6 test-stage7
-.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update stage6-smoke stage7-smoke
-.PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6 bench-stage7
+.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5 test-stage6 test-stage7 test-stage8
+.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update stage6-smoke stage7-smoke stage8-smoke
+.PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6 bench-stage7 bench-stage8
 
 UV ?= uv
 UV_VERSION ?= 0.9.18
@@ -85,6 +85,24 @@ test-stage7:
 		tests/test_stage7_evaluate.py \
 		tests/test_stage7_train.py
 
+test-stage8:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_build_castles.py \
+		tests/test_build_tracking.py \
+		tests/test_build_reservoir.py \
+		tests/test_build_metrics.py \
+		tests/test_curriculum.py \
+		tests/test_collector.py \
+		tests/test_collector_future_contracts.py \
+		tests/test_collector_persistence.py \
+		tests/test_learner.py \
+		tests/test_checkpoint.py \
+		tests/test_stage8_checkpoint.py \
+		tests/test_stage6_train.py \
+		tests/test_stage8_train.py \
+		tests/test_stage8_benchmark.py \
+		tests/test_stage8_evaluate.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
@@ -102,6 +120,9 @@ stage6-smoke:
 
 stage7-smoke:
 	$(CPU_PYTHON) scripts/stage7_smoke.py
+
+stage8-smoke:
+	$(CPU_PYTHON) scripts/stage8_smoke.py
 
 test-focused:
 	$(CPU_PYTHON) -m pytest -q \
@@ -128,7 +149,15 @@ test-focused:
 		tests/test_stage7_acceptance.py \
 		tests/test_stage7_benchmark.py \
 		tests/test_stage7_evaluate.py \
-		tests/test_stage7_train.py
+		tests/test_stage7_train.py \
+		tests/test_build_castles.py \
+		tests/test_build_tracking.py \
+		tests/test_build_reservoir.py \
+		tests/test_build_metrics.py \
+		tests/test_stage8_checkpoint.py \
+		tests/test_stage8_train.py \
+		tests/test_stage8_benchmark.py \
+		tests/test_stage8_evaluate.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py
@@ -153,6 +182,13 @@ bench-stage7:
 		--num-epochs 4 --num-minibatches 64 --samples 1 \
 		--compute-dtype bfloat16 --seed 20260803 \
 		--stage7-curriculum
+
+bench-stage8:
+	$(TRAIN_PYTHON) scripts/stage8_benchmark.py --platform gpu \
+		--batch-size 1024 --rollout-length 64 \
+		--num-epochs 4 --num-minibatches 64 --samples 1 \
+		--compute-dtype bfloat16 --seed 20260803 \
+		--reservoir-fill capacity
 
 # Local match between two reference bots under the competition ruleset
 match:

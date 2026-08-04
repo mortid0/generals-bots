@@ -25,6 +25,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from generals.core.game import GameState
+from training import build_tracking as BT
 from training import collector as R
 from training import critic_features as CF
 from training import memory as M
@@ -32,7 +33,7 @@ from training import wire as W
 
 
 FORMAT_NAME = "generals-bots.collector-snapshot"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 _MANIFEST_MEMBER = "manifest.json"
 _MANIFEST_DIGEST_MEMBER = "manifest.sha256"
 
@@ -67,6 +68,11 @@ def _state_items(state: R.CollectorState):
         "episode_pbrs_scale",
     ):
         yield f"state.{field}", getattr(state, field)
+    for field in BT.BuildTracker._fields:
+        yield (
+            f"state.build_tracker.{field}",
+            getattr(state.build_tracker, field),
+        )
 
 
 _EXPECTED_NAMES = tuple(
@@ -87,6 +93,10 @@ _EXPECTED_NAMES = tuple(
         "state.opening_episode",
         "state.episode_horizon",
         "state.episode_pbrs_scale",
+    ]
+    + [
+        f"state.build_tracker.{field}"
+        for field in BT.BuildTracker._fields
     ]
 )
 
@@ -130,6 +140,12 @@ _EXPECTED_DTYPES = {
     "state.opening_episode": np.dtype(np.bool_),
     "state.episode_horizon": np.dtype(np.int32),
     "state.episode_pbrs_scale": np.dtype(np.float32),
+    **{
+        f"state.build_tracker.{field}": np.dtype(
+            np.bool_ if field in ("occupied", "owned") else np.int32
+        )
+        for field in BT.BuildTracker._fields
+    },
 }
 
 
@@ -535,6 +551,12 @@ def _reconstruct_state(values):
         memory=memory,
         observed_turns=values["state.observed_memories.observed_turns"],
     )
+    build_tracker = BT.BuildTracker(
+        **{
+            field: values[f"state.build_tracker.{field}"]
+            for field in BT.BuildTracker._fields
+        }
+    )
     return R.CollectorState(
         game_state=game_state,
         observations=observations,
@@ -548,6 +570,7 @@ def _reconstruct_state(values):
         opening_episode=values["state.opening_episode"],
         episode_horizon=values["state.episode_horizon"],
         episode_pbrs_scale=values["state.episode_pbrs_scale"],
+        build_tracker=build_tracker,
     )
 
 

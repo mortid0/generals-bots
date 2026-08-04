@@ -600,7 +600,14 @@ def test_diagnostics_keep_weighted_build_probability_and_minibatch_spikes():
             [0.9, 0.9], dtype=jnp.float32
         ),
         eligible_build_count=jnp.asarray([9.0, 1.0], dtype=jnp.float32),
+        eligible_build_site_entropy_sum=jnp.asarray(
+            [9.0, 1.0], dtype=jnp.float32
+        ),
+        eligible_build_site_entropy_normalized_sum=jnp.asarray(
+            [0.45, 0.05], dtype=jnp.float32
+        ),
         selected_build_frequency=ordinary,
+        selected_build_count=jnp.asarray([3.0, 1.0], dtype=jnp.float32),
         actor_logit_rms=ordinary,
         critic_value_rms=ordinary,
     )
@@ -624,6 +631,18 @@ def test_diagnostics_keep_weighted_build_probability_and_minibatch_spikes():
     np.testing.assert_allclose(
         diagnostics.eligible_build_probability, 0.18, rtol=0, atol=1e-7
     )
+    np.testing.assert_allclose(
+        diagnostics.eligible_build_site_entropy, 1.0, rtol=0, atol=1e-7
+    )
+    np.testing.assert_allclose(
+        diagnostics.eligible_build_site_entropy_normalized,
+        0.05,
+        rtol=0,
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        diagnostics.selected_build_probability, 0.4, rtol=0, atol=1e-7
+    )
     np.testing.assert_allclose(diagnostics.approximate_kl, 0.4, atol=1e-7)
     np.testing.assert_allclose(diagnostics.max_approximate_kl, 0.7, atol=0)
     np.testing.assert_allclose(diagnostics.actor_gradient_norm, 3.5, atol=0)
@@ -640,12 +659,20 @@ def test_diagnostics_keep_weighted_build_probability_and_minibatch_spikes():
         eligible_build_frequency=jnp.zeros((2,), dtype=jnp.float32),
         eligible_build_probability_sum=jnp.zeros((2,), dtype=jnp.float32),
         eligible_build_count=jnp.zeros((2,), dtype=jnp.float32),
+        eligible_build_site_entropy_sum=jnp.zeros((2,), dtype=jnp.float32),
+        eligible_build_site_entropy_normalized_sum=jnp.zeros(
+            (2,), dtype=jnp.float32
+        ),
+        selected_build_count=jnp.zeros((2,), dtype=jnp.float32),
     )
     no_eligible = L._aggregate_minibatch_diagnostics(
         minibatches._replace(losses=no_eligible_losses)
     )
     assert float(no_eligible.eligible_build_frequency) == 0.0
     assert float(no_eligible.eligible_build_probability) == 0.0
+    assert float(no_eligible.eligible_build_site_entropy) == 0.0
+    assert float(no_eligible.eligible_build_site_entropy_normalized) == 0.0
+    assert float(no_eligible.selected_build_probability) == 0.0
     assert bool(jnp.isfinite(no_eligible.eligible_build_probability))
 
 

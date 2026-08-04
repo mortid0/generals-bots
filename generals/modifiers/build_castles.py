@@ -64,6 +64,25 @@ def build_cost_grid(state: game.GameState, player_idx: int) -> jnp.ndarray:
     return cost
 
 
+def legal_build_mask(
+    state: game.GameState,
+    player_idx: int,
+    cost: jnp.ndarray | None = None,
+) -> jnp.ndarray:
+    """Return the exact live-state legality mask for one builder.
+
+    This is the authoritative engine predicate shared by action resolution and
+    training-only diagnostics. Keeping the predicate public prevents the
+    build-opportunity curriculum from growing a second, subtly different copy
+    of pricing or pre-move legality.
+    """
+    if cost is None:
+        cost = build_cost_grid(state, player_idx)
+    owns = state.ownership[player_idx]
+    plain = ~state.generals & ~state.castles
+    return owns & plain & (state.armies >= cost) & (state.winner < 0)
+
+
 def _apply_one(state: game.GameState, player_idx: int, action: jnp.ndarray) -> game.GameState:
     H, W = state.armies.shape
     is_build = action[0] == BUILD
@@ -72,12 +91,13 @@ def _apply_one(state: game.GameState, player_idx: int, action: jnp.ndarray) -> g
     rs = jnp.clip(r, 0, H - 1)
     cs = jnp.clip(c, 0, W - 1)
 
-    owns = state.ownership[player_idx, rs, cs]  # implies passable, not enemy/neutral
-    plain = ~state.generals[rs, cs] & ~state.castles[rs, cs]
-    cost = build_cost_grid(state, player_idx)[rs, cs]
-    affords = state.armies[rs, cs] >= cost
-    alive = state.winner < 0
-    valid = is_build & in_bounds & owns & plain & affords & alive
+    cost_grid = build_cost_grid(state, player_idx)
+    cost = cost_grid[rs, cs]
+    valid = (
+        is_build
+        & in_bounds
+        & legal_build_mask(state, player_idx, cost_grid)[rs, cs]
+    )
 
     return state._replace(
         armies=jnp.where(valid, state.armies.at[rs, cs].add(-cost), state.armies),

@@ -41,7 +41,7 @@ import numpy as np  # noqa: E402
 
 # Load the training stack only after main has applied --platform.  Tests and
 # other scripts may call this idempotent helper before using the importable API.
-C = CU = K = L = N = OM = R = None
+BM = BR = C = CU = F = K = L = N = OM = P = R = None
 
 LOG_SCHEMA_VERSION = 1
 DEFAULT_SEED = 20260803
@@ -486,26 +486,34 @@ class PreservedPathIdentities:
 
 def load_training_stack() -> None:
     """Import Stage 6 modules once, after any platform override is installed."""
-    global C, CU, K, L, N, OM, R
+    global BM, BR, C, CU, F, K, L, N, OM, P, R
 
     if L is not None:
         return
     from training import (
+        build_metrics,
+        build_reservoir,
         checkpoint,
         collector,
         critic,
         curriculum,
+        features,
         learner,
         network,
         opening_metrics,
+        policy,
     )
 
+    BM = build_metrics
+    BR = build_reservoir
     C = critic
     CU = curriculum
+    F = features
     K = checkpoint
     L = learner
     N = network
     OM = opening_metrics
+    P = policy
     R = collector
 
 
@@ -693,6 +701,135 @@ def _validate_training_shape(
         )
 
 
+def _build_seed_policy(_params, inputs, _key):
+    """Feed one general-adjacent tile until a legal build is available."""
+    build_available = jax.numpy.any(inputs.build_mask)
+    own_general = (
+        inputs.planes[F.CHANNELS.index("own_general")] > 0.5
+    )
+    feed_mask = inputs.move_mask8[: P.NUM_DIRECTIONS] & own_general[None]
+    feed = P.encode_action(
+        P.TYPE_MOVE,
+        jax.numpy.argmax(feed_mask.reshape(-1)),
+        F.ACTOR_BOARD_SIZE,
+        F.ACTOR_BOARD_SIZE,
+    )
+    passed = P.encode_action(
+        P.TYPE_PASS,
+        0,
+        F.ACTOR_BOARD_SIZE,
+        F.ACTOR_BOARD_SIZE,
+    )
+    action = jax.numpy.where(
+        ~build_available & jax.numpy.any(feed_mask), feed, passed
+    )
+    return action, jax.numpy.float32(0.0)
+
+
+def _build_seed_critic(_params, _inputs):
+    """Avoid compiling the production critic for discarded seed rollouts."""
+    zero = jax.numpy.float32(0.0)
+    return C.CriticOutputs(full_value=zero, opening_value=zero)
+
+
+def _seed_build_reservoir(session, build_config):
+    """Create a discarded deterministic funnel and capture exact boundaries."""
+    if not isinstance(build_config, BR.BuildOpportunityConfig):
+        raise TypeError("build_config must be a BuildOpportunityConfig")
+    if not session.env.build_castles:
+        raise ValueError("Stage 8 requires build_castles to be enabled")
+
+    opening_config = CU.config_from_curriculum_state(
+        session.curriculum_state
+    )
+    scheduled_runtime = CU.runtime_for_environment_steps(
+        opening_config, 0, session.config.gamma
+    )
+    # The seed source must be full games even for a custom Stage 8 schedule,
+    # while all other frozen episode metadata must match production. In
+    # particular, injected continuations retain the scheduled PBRS scale.
+    runtime = CU.CurriculumRuntime(
+        opening_probability=jax.numpy.float32(0.0),
+        pbrs_scale=scheduled_runtime.pbrs_scale,
+        gamma=scheduled_runtime.gamma,
+    )
+    seed_key = jrandom.fold_in(
+        jrandom.PRNGKey(session.run_provenance.initial_seed),
+        0x4255494C,
+    )
+    seed_state = R.initialize_from_pool(
+        session.pool,
+        seed_key,
+        num_envs=_batch_size(session),
+        curriculum_config=opening_config,
+        runtime=runtime,
+        full_horizon=session.env.truncation,
+    )
+    seed_step = R.make_rollout_chunk(
+        session.env,
+        1,
+        policy_apply=_build_seed_policy,
+        critic_apply=_build_seed_critic,
+        truncation_bootstrap_capacity=(
+            session.config.truncation_bootstrap_capacity
+        ),
+        curriculum_config=opening_config,
+    )
+    target_size = min(
+        _batch_size(session),
+        max(
+            build_config.seed_min_size,
+            math.ceil(
+                build_config.target_lane_fraction * _batch_size(session)
+            ),
+        ),
+    )
+    if target_size > build_config.capacity:
+        raise ValueError(
+            "build reservoir capacity is smaller than the initial mixture "
+            f"requirement: need {target_size}, got {build_config.capacity}"
+        )
+    reservoir = BR.BuildReservoir(snapshot=None, eligible_seen=0)
+    best_eligible = 0
+    for step in range(build_config.seed_max_steps + 1):
+        eligible = np.asarray(
+            jax.device_get(
+                BR.eligibility_by_lane(seed_state, session.env)
+            ),
+            dtype=bool,
+        )
+        best_eligible = max(best_eligible, int(np.count_nonzero(eligible)))
+        if best_eligible >= target_size:
+            reservoir = BR.update_from_state(
+                reservoir,
+                seed_state,
+                session.pool,
+                session.env,
+                build_config,
+                seed=session.run_provenance.initial_seed,
+                update_step=0,
+            )
+            if reservoir.size >= target_size:
+                return reservoir
+        if step == build_config.seed_max_steps:
+            break
+        seed_chunk = seed_step(
+            None,
+            None,
+            seed_state,
+            session.pool,
+            runtime,
+        )
+        jax.block_until_ready(seed_chunk)
+        seed_state = seed_chunk.final_state
+        del seed_chunk
+    raise RuntimeError(
+        "Stage 8 build-opportunity funnel failed to seed the reservoir: "
+        f"needed {target_size}, observed {best_eligible} eligible lanes in "
+        f"{build_config.seed_max_steps} steps"
+    )
+
+
 def initialize_session(
     *,
     seed: int,
@@ -732,6 +869,7 @@ def initialize_session(
         else:
             curriculum_state = DEFAULT_CURRICULUM_FACTORY()
     curriculum_config = CU.config_from_curriculum_state(curriculum_state)
+    build_config = BR.config_from_curriculum_state(curriculum_state)
     runtime = CU.runtime_for_environment_steps(
         curriculum_config, 0, config.gamma
     )
@@ -754,7 +892,17 @@ def initialize_session(
         run_provenance=K.RunProvenance(initial_seed=seed),
         curriculum_state=curriculum_state,
         opponent_archive_metadata=opponent_archive_metadata,
+        build_reservoir=(
+            None
+            if build_config is None
+            else BR.BuildReservoir(snapshot=None, eligible_seen=0)
+        ),
     )
+    if build_config is not None:
+        session = dataclasses.replace(
+            session,
+            build_reservoir=_seed_build_reservoir(session, build_config),
+        )
     jax.block_until_ready((pool, learner_state, collector_state))
     return session
 
@@ -780,6 +928,7 @@ def checkpoint_session(
         session.run_provenance,
         session.curriculum_state,
         session.opponent_archive_metadata,
+        build_reservoir=session.build_reservoir,
         replacement_guard=replacement_guard,
     )
 
@@ -850,6 +999,9 @@ def run_update(
     curriculum_config = CU.config_from_curriculum_state(
         session.curriculum_state
     )
+    build_config = BR.config_from_curriculum_state(
+        session.curriculum_state
+    )
     runtime = CU.runtime_for_environment_steps(
         curriculum_config,
         _environment_steps(session),
@@ -857,14 +1009,46 @@ def run_update(
     )
     total_start = time.perf_counter()
     collect_start = time.perf_counter()
+    collector_state = session.collector_state
+    build_reservoir = session.build_reservoir
+    mixture_metrics = None
+    completed_update = _update_step(session)
+    if build_config is not None:
+        if not isinstance(build_reservoir, BR.BuildReservoir):
+            raise ValueError(
+                "Stage 8 session is missing its build opportunity reservoir"
+            )
+        (
+            collector_state,
+            build_reservoir,
+            mixture_metrics,
+        ) = BR.mix_into_state(
+            build_reservoir,
+            collector_state,
+            session.pool,
+            session.env,
+            build_config,
+            seed=session.run_provenance.initial_seed,
+            update_step=completed_update,
+        )
     chunk = executables.collect(
         session.learner_state.actor_params,
         session.learner_state.critic_params,
-        session.collector_state,
+        collector_state,
         session.pool,
         runtime,
     )
     jax.block_until_ready(chunk)
+    if build_config is not None:
+        build_reservoir = BR.update_from_state(
+            build_reservoir,
+            chunk.final_state,
+            session.pool,
+            session.env,
+            build_config,
+            seed=session.run_provenance.initial_seed,
+            update_step=completed_update,
+        )
     collector_seconds = time.perf_counter() - collect_start
 
     learner_start = time.perf_counter()
@@ -881,6 +1065,7 @@ def run_update(
         session,
         learner_state=learner_state,
         collector_state=chunk.final_state,
+        build_reservoir=build_reservoir,
     )
     metrics = {
         "environment_steps_this_update": environment_steps,
@@ -899,6 +1084,12 @@ def run_update(
             chunk, include_opening_diagnostics=curriculum_config is not None
         )
         metrics["diagnostics"] = diagnostic_values
+        if build_config is not None:
+            metrics["build"] = BM.summarize_build_rollout(
+                chunk,
+                learner_diagnostics=diagnostics,
+                mixture_metrics=mixture_metrics,
+            )
     return UpdateResult(
         session=next_session,
         chunk=chunk,

@@ -32,7 +32,7 @@ from training import symmetry as S
 
 LEARNER_STATE_VERSION = 1
 OPTIMIZER_STATE_VERSION = 1
-PPO_OBJECTIVE_VERSION = 2
+PPO_OBJECTIVE_VERSION = 3
 MIXED_PRECISION_POLICY_VERSION = 1
 _UINT32_MASK = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
@@ -279,7 +279,10 @@ class LossDiagnostics(NamedTuple):
     eligible_build_frequency: jnp.ndarray
     eligible_build_probability_sum: jnp.ndarray
     eligible_build_count: jnp.ndarray
+    eligible_build_site_entropy_sum: jnp.ndarray
+    eligible_build_site_entropy_normalized_sum: jnp.ndarray
     selected_build_frequency: jnp.ndarray
+    selected_build_count: jnp.ndarray
     actor_logit_rms: jnp.ndarray
     critic_value_rms: jnp.ndarray
 
@@ -300,7 +303,10 @@ class PPODiagnostics(NamedTuple):
     clip_fraction: jnp.ndarray
     eligible_build_frequency: jnp.ndarray
     eligible_build_probability: jnp.ndarray
+    eligible_build_site_entropy: jnp.ndarray
+    eligible_build_site_entropy_normalized: jnp.ndarray
     selected_build_frequency: jnp.ndarray
+    selected_build_probability: jnp.ndarray
     actor_logit_rms: jnp.ndarray
     critic_value_rms: jnp.ndarray
     actor_gradient_norm: jnp.ndarray
@@ -928,6 +934,20 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
     ).astype(jnp.float32)
     selected_build = batch.actions[:, 0] == P.ENGINE_KIND_BUILD
     eligible_build = build_eligible.astype(jnp.float32)
+    legal_build_counts = jax.vmap(
+        lambda inputs: jnp.sum(
+            inputs.build_mask, dtype=jnp.float32
+        )
+    )(batch.actor_inputs)
+    build_site_entropies = entropies[:, 2].astype(jnp.float32)
+    normalized_entropy_denominator = jnp.log(
+        jnp.maximum(legal_build_counts, jnp.float32(2.0))
+    )
+    normalized_site_entropies = jnp.where(
+        legal_build_counts > 1.0,
+        build_site_entropies / normalized_entropy_denominator,
+        jnp.float32(0.0),
+    )
     eligible_build_probability_sum = jnp.sum(
         jnp.where(
             build_eligible,
@@ -958,7 +978,26 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         ),
         eligible_build_probability_sum=eligible_build_probability_sum,
         eligible_build_count=eligible_build_count,
+        eligible_build_site_entropy_sum=jnp.sum(
+            jnp.where(
+                build_eligible,
+                build_site_entropies,
+                jnp.float32(0.0),
+            ),
+            dtype=jnp.float32,
+        ),
+        eligible_build_site_entropy_normalized_sum=jnp.sum(
+            jnp.where(
+                build_eligible,
+                normalized_site_entropies,
+                jnp.float32(0.0),
+            ),
+            dtype=jnp.float32,
+        ),
         selected_build_frequency=jnp.mean(
+            selected_build.astype(jnp.float32), dtype=jnp.float32
+        ),
+        selected_build_count=jnp.sum(
             selected_build.astype(jnp.float32), dtype=jnp.float32
         ),
         actor_logit_rms=jnp.sqrt(jnp.mean(logit_means, dtype=jnp.float32)),
@@ -1089,6 +1128,29 @@ def _aggregate_minibatch_diagnostics(
         / eligible_count,
         jnp.float32(0.0),
     )
+    eligible_site_entropy = jnp.where(
+        eligible_count > 0.0,
+        jnp.sum(
+            losses.eligible_build_site_entropy_sum,
+            axis=0,
+            dtype=jnp.float32,
+        )
+        / eligible_count,
+        jnp.float32(0.0),
+    )
+    eligible_site_entropy_normalized = jnp.where(
+        eligible_count > 0.0,
+        jnp.sum(
+            losses.eligible_build_site_entropy_normalized_sum,
+            axis=0,
+            dtype=jnp.float32,
+        )
+        / eligible_count,
+        jnp.float32(0.0),
+    )
+    selected_count = jnp.sum(
+        losses.selected_build_count, axis=0, dtype=jnp.float32
+    )
     opening_frequencies = losses.opening_sample_frequency.astype(jnp.float32)
     full_frequencies = jnp.float32(1.0) - opening_frequencies
 
@@ -1123,7 +1185,16 @@ def _aggregate_minibatch_diagnostics(
         clip_fraction=mean(losses.clip_fraction),
         eligible_build_frequency=mean(losses.eligible_build_frequency),
         eligible_build_probability=eligible_probability,
+        eligible_build_site_entropy=eligible_site_entropy,
+        eligible_build_site_entropy_normalized=(
+            eligible_site_entropy_normalized
+        ),
         selected_build_frequency=mean(losses.selected_build_frequency),
+        selected_build_probability=jnp.where(
+            eligible_count > 0.0,
+            selected_count / eligible_count,
+            jnp.float32(0.0),
+        ),
         actor_logit_rms=mean(losses.actor_logit_rms),
         critic_value_rms=mean(losses.critic_value_rms),
         actor_gradient_norm=mean(diagnostics.actor_gradient_norm),

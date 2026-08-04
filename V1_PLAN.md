@@ -30,7 +30,7 @@ exported.
 | 5 | Batched rollout collector | 1–4 | complete; recorded 2026-08-03 |
 | 6 | PPO learner/checkpoints | 5 | complete; recorded 2026-08-03 |
 | 7 | Opening curriculum/PBRS | 6 | in progress; implementation/CPU gates pass, gameplay gates pending |
-| 8 | Build-opportunity curriculum | 6 | not started |
+| 8 | Build-opportunity curriculum | 6 | in progress; implementation/performance gates pass, gameplay gates pending |
 | 9 | Deathtouch curriculum/tactics | 6 | not started |
 | 10 | Opponent population/promotion | 6–9 | not started |
 | 11 | Export and C++ target | 1–3, 9 | not started |
@@ -1101,6 +1101,47 @@ coverage.
 Paired counterfactual build rollouts are deliberately deferred until after v1.
 When added, regenerate their current-policy targets continuously and keep the
 auxiliary loss modest.
+
+### Implementation record (2026-08-04)
+
+The hardened Stage 8 implementation is recorded in `docs/stage8.md`. It adds a
+deterministic Algorithm-R reservoir of exact full-lane collector snapshots, a
+discarded seed-only opportunity funnel, shortfall-based 15% mixture injection,
+atomic checkpoint persistence, and a cross-chunk build lifecycle tracker.
+The engine predicate owns resolution and lifecycle attribution while the exact
+feature-derived policy mask owns opportunity eligibility; Stage 2 parity tests
+and the host safety check bind the two. Injection now reports occupied
+lifecycle slots it necessarily discards and checkpoints the cumulative count.
+Compact training diagnostics cover eligibility, probability,
+selection/execution, cost/remainder, capture/survival, production, outcome,
+and independent timing/site conditioning; type and site entropies remain
+separate. No direct construction reward was added.
+
+Acceptance coverage reaches opportunities through real collector trajectories,
+and now runs the default 160-turn funnel across a real 16-board competition
+pool containing every ordered 18–21 dimension. It pins exact whole-context
+selection/injection and untargeted lanes, verifies snapshot memory continuation
+without a second observation, exercises exact pricing/resolution and
+unavailable-build floor behavior, checks deterministic reservoir continuation
+and streamed checkpoint saving, and validates the no-build counterfactual
+mask. The held-out evaluator covers every competition dimension, D4 selector,
+and seat assignment with board-clustered Student-t intervals, explicit score
+composition, and noncollapse/selectivity/noninferiority gates.
+
+The production RTX 3090 benchmark at 1,024×64 with a capacity-full reservoir
+measures 17,213.6 collector-plus-reservoir environment steps/s, 1,936.168
+full-loop environment steps/s, and an 8.339-GiB allocator high-water mark. The
+4,096-lane raw array payload is 124,030,976 bytes (30,281 per lane); checkpoint
+saving hashes and embeds it incrementally. Full-loop throughput is 5.01% below
+the frozen Stage 7 row. The deterministic Stage 8 reservoir/build smoke also
+passes. The final implementation worktree passes all 592 repository tests in
+485.97 seconds.
+
+No trained Stage 8 checkpoint or held-out report exists in this worktree.
+Stage 8 therefore remains in progress at the gameplay exit gate; this is an
+implementation record, not a gameplay-completion claim. Stage 7's gameplay
+gates also remain open, so these two stages are explicitly stacked as
+implementation-complete but gameplay-pending work.
 
 ---
 

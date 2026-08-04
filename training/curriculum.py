@@ -191,7 +191,25 @@ def config_from_curriculum_state(value) -> OpeningCurriculumConfig | None:
                 "disabled curriculum_state must be canonical Stage 6 metadata"
             )
         return None
-    expected = {"version", "stage", "enabled", "config"}
+    stage = value.get("stage")
+    if type(stage) is not int:
+        raise TypeError("enabled curriculum_state.stage must be an integer")
+    if stage == 7:
+        expected = {"version", "stage", "enabled", "config"}
+    elif stage == 8:
+        expected = {
+            "version",
+            "stage",
+            "enabled",
+            "config",
+            "build",
+        }
+        if type(value.get("build")) is not dict:
+            raise TypeError(
+                "Stage 8 build metadata must be an object"
+            )
+    else:
+        raise ValueError("enabled opening curriculum must have stage 7 or 8")
     actual = set(value)
     if actual != expected:
         raise ValueError(
@@ -204,8 +222,6 @@ def config_from_curriculum_state(value) -> OpeningCurriculumConfig | None:
             "curriculum version mismatch: "
             f"got {value['version']!r}, expected {CURRICULUM_VERSION}"
         )
-    if type(value["stage"]) is not int or value["stage"] != 7:
-        raise ValueError("enabled opening curriculum must have stage 7")
     return OpeningCurriculumConfig.from_dict(value["config"])
 
 
