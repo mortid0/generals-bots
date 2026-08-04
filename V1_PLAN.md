@@ -29,7 +29,7 @@ exported.
 | 4 | Asymmetric critic | 2 | complete; recorded 2026-08-03 |
 | 5 | Batched rollout collector | 1–4 | complete; recorded 2026-08-03 |
 | 6 | PPO learner/checkpoints | 5 | complete; recorded 2026-08-03 |
-| 7 | Opening curriculum/PBRS | 6 | not started |
+| 7 | Opening curriculum/PBRS | 6 | in progress; implementation/CPU gates pass, gameplay gates pending |
 | 8 | Build-opportunity curriculum | 6 | not started |
 | 9 | Deathtouch curriculum/tactics | 6 | not started |
 | 10 | Opponent population/promotion | 6–9 | not started |
@@ -1021,6 +1021,32 @@ Phi_j      = -Phi_i
 - The actor materially exceeds bundled expansion baselines on held-out openings
   across all dimensions and D4 orientations.
 - Full-game fine-tuning does not catastrophically erase opening performance.
+
+### Implementation record — 2026-08-04
+
+The hardened Stage 7 implementation is recorded in `docs/stage7.md`. It
+includes shared contact state, smooth contact-accelerated zero-sum PBRS,
+per-episode 80–100 turn opening assignments and frozen shaping strength,
+distinct opening scores and critic targets, schedule/checkpoint persistence,
+compact log-gated training metrics, and a clustered held-out dimension×D4
+evaluator with Student-t intervals, an eight-board-per-bucket minimum, and a
+declared retention tolerance. Retention references must share immutable run,
+PPO, and curriculum lineage and have a strictly earlier environment counter.
+The enabled-curriculum compiled/reference oracle is covered, the frozen
+Stage 5/6 action-key streams are pinned, and the bundled-expander mirror
+matches its Python implementation over 4,000 deterministic random frames.
+`make test-stage7` passes 210 tests, `make stage7-smoke` passes, and the full
+repository passes 539 tests.
+
+The enabled initial-curriculum RTX 3090 measurement at the production
+1,024×64 shape reaches 29,082.615 collector environment steps/s, 2,038.192
+full-loop environment steps/s, and a 6.106-GiB peak. Relative to the frozen
+Stage 6 row, those are +0.20%, +0.39%, and +3.46 MiB respectively; all
+diagnostics are finite.
+
+No trained checkpoint or held-out/fine-tuning report has yet demonstrated
+either gameplay exit gate. Stage 7 remains in progress; this is an
+implementation record, not a completion record.
 
 ---
 

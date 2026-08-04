@@ -32,7 +32,7 @@ from training import wire as W
 
 
 FORMAT_NAME = "generals-bots.collector-snapshot"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 _MANIFEST_MEMBER = "manifest.json"
 _MANIFEST_DIGEST_MEMBER = "manifest.sha256"
 
@@ -60,6 +60,11 @@ def _state_items(state: R.CollectorState):
         "symmetries",
         "episode_ids",
         "episode_steps",
+        "ever_contact",
+        "contact_turn",
+        "opening_episode",
+        "episode_horizon",
+        "episode_pbrs_scale",
     ):
         yield f"state.{field}", getattr(state, field)
 
@@ -77,6 +82,11 @@ _EXPECTED_NAMES = tuple(
         "state.symmetries",
         "state.episode_ids",
         "state.episode_steps",
+        "state.ever_contact",
+        "state.contact_turn",
+        "state.opening_episode",
+        "state.episode_horizon",
+        "state.episode_pbrs_scale",
     ]
 )
 
@@ -115,6 +125,11 @@ _EXPECTED_DTYPES = {
     "state.symmetries": np.dtype(np.int32),
     "state.episode_ids": np.dtype(np.int32),
     "state.episode_steps": np.dtype(np.int32),
+    "state.ever_contact": np.dtype(np.bool_),
+    "state.contact_turn": np.dtype(np.int32),
+    "state.opening_episode": np.dtype(np.bool_),
+    "state.episode_horizon": np.dtype(np.int32),
+    "state.episode_pbrs_scale": np.dtype(np.float32),
 }
 
 
@@ -528,6 +543,11 @@ def _reconstruct_state(values):
         symmetries=values["state.symmetries"],
         episode_ids=values["state.episode_ids"],
         episode_steps=values["state.episode_steps"],
+        ever_contact=values["state.ever_contact"],
+        contact_turn=values["state.contact_turn"],
+        opening_episode=values["state.opening_episode"],
+        episode_horizon=values["state.episode_horizon"],
+        episode_pbrs_scale=values["state.episode_pbrs_scale"],
     )
 
 

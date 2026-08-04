@@ -77,6 +77,30 @@ def test_auto_reset_carries_selected_pool_entry_dimensions():
     assert tuple(int(dim) for dim in next_state.grid_dims) == (3, 4)
 
 
+def test_step_truncation_override_applies_only_to_that_call():
+    env = GeneralsEnv(grid_dims=(4, 4), truncation=5, pool_size=1)
+    grid = jnp.zeros((4, 4), dtype=jnp.int32)
+    grid = grid.at[0, 0].set(1).at[3, 3].set(2)
+    current = create_initial_state(grid, grid_dims=(4, 4))
+    pool = jax.tree.map(lambda value: value[None], current)
+    actions = jnp.stack([PASS, PASS])
+
+    default_timestep, default_next = env.step(current, actions, pool)
+    override_timestep, override_next = env.step(
+        current,
+        actions,
+        pool,
+        truncation_override=jnp.int32(1),
+    )
+
+    assert not bool(default_timestep.truncated)
+    assert int(default_next.time) == 1
+    assert bool(override_timestep.truncated)
+    assert int(override_timestep.last_state.time) == 1
+    assert int(override_next.time) == 0
+    assert env.truncation == 5
+
+
 def test_competition_generation_strips_castles_for_every_dimension(monkeypatch):
     """Every scheduled rectangle starts castle-free under build-castles."""
     env = GeneralsEnv(mode="competition")

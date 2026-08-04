@@ -249,8 +249,9 @@ def checkpoint_case(tmp_path_factory) -> CheckpointCase:
 
     run_provenance = K.RunProvenance(initial_seed=S6.SEED)
     curriculum_state = {
+        "version": 1,
+        "stage": 6,
         "phase": 0,
-        "opening_weight": 0.0,
         "enabled": False,
     }
     opponent_archive_metadata = [
@@ -395,6 +396,20 @@ def test_run_provenance_schema_is_exact(tmp_path, checkpoint_members):
 
         with pytest.raises(K.CheckpointFormatError, match=message):
             K.load_checkpoint(path)
+
+
+def test_rechecksummed_curriculum_schema_fails_closed(
+    tmp_path, checkpoint_members
+):
+    manifest = json.loads(checkpoint_members["manifest.json"])
+    manifest["curriculum_state"] = {"enabled": False}
+    path = tmp_path / "bad-curriculum.checkpoint"
+    _write_archive(path, _replace_manifest(checkpoint_members, manifest))
+
+    with pytest.raises(
+        K.CheckpointFormatError, match="disabled.*fields mismatch"
+    ):
+        K.load_checkpoint(path)
 
 
 @pytest.mark.parametrize(

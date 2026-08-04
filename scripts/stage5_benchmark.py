@@ -386,6 +386,16 @@ def advance_collector_state(
     completed_lengths = jnp.where(
         reset, state.episode_steps + jnp.int32(1), jnp.int32(0)
     )
+    successor_contacts = jax.vmap(R.CU.update_contact)(
+        state.ever_contact,
+        state.contact_turn,
+        timestep.last_state,
+    )
+    reset_contacts = jax.vmap(R.CU.update_contact)(
+        jnp.zeros_like(state.ever_contact),
+        jnp.full_like(state.contact_turn, -1),
+        next_game_state,
+    )
     next_state = R.CollectorState(
         game_state=next_game_state,
         observations=observations,
@@ -399,6 +409,25 @@ def advance_collector_state(
         episode_steps=jnp.where(
             reset, 0, state.episode_steps + jnp.int32(1)
         ).astype(jnp.int32),
+        ever_contact=jnp.where(
+            reset,
+            reset_contacts.ever_contact,
+            successor_contacts.ever_contact,
+        ),
+        contact_turn=jnp.where(
+            reset,
+            reset_contacts.contact_turn,
+            successor_contacts.contact_turn,
+        ),
+        opening_episode=jnp.where(
+            reset, jnp.bool_(False), state.opening_episode
+        ),
+        episode_horizon=jnp.where(
+            reset, jnp.int32(env.truncation), state.episode_horizon
+        ),
+        episode_pbrs_scale=jnp.where(
+            reset, jnp.float32(0.0), state.episode_pbrs_scale
+        ),
     )
     return next_state, reset, completed_lengths
 

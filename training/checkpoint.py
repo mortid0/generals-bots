@@ -34,6 +34,7 @@ from training import collector as R
 from training import collector_persistence as CP
 from training import critic as C
 from training import critic_features as CF
+from training import curriculum as CU
 from training import features as F
 from training import learner as L
 from training import memory as M
@@ -288,6 +289,7 @@ def _versions() -> dict[str, int]:
         "critic_input_abi_version": CF.CRITIC_INPUT_ABI_VERSION,
         "critic_model_version": C.CRITIC_MODEL_VERSION,
         "critic_initialization_version": C.CRITIC_INITIALIZATION_VERSION,
+        "curriculum_version": CU.CURRICULUM_VERSION,
         "collector_state_version": R.COLLECTOR_STATE_VERSION,
         "collector_snapshot_version": R.SNAPSHOT_VERSION,
         "collector_persistence_format_version": CP.FORMAT_VERSION,
@@ -818,6 +820,7 @@ def save_checkpoint(
     curriculum_metadata = _validate_json_metadata(
         curriculum_state, "curriculum_state"
     )
+    CU.config_from_curriculum_state(curriculum_metadata)
     archive_metadata = _validate_json_metadata(
         opponent_archive_metadata, "opponent_archive_metadata"
     )
@@ -962,11 +965,12 @@ def _validate_manifest(manifest: Any) -> None:
         _validate_json_metadata(
             manifest["curriculum_state"], "checkpoint curriculum_state"
         )
+        CU.config_from_curriculum_state(manifest["curriculum_state"])
         _validate_json_metadata(
             manifest["opponent_archive_metadata"],
             "checkpoint opponent_archive_metadata",
         )
-    except TypeError as error:
+    except (TypeError, ValueError) as error:
         raise CheckpointFormatError(str(error)) from error
 
 

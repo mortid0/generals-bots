@@ -1,7 +1,7 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
-.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5 test-stage6
-.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update stage6-smoke
-.PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6
+.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5 test-stage6 test-stage7
+.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update stage6-smoke stage7-smoke
+.PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6 bench-stage7
 
 UV ?= uv
 UV_VERSION ?= 0.9.18
@@ -71,6 +71,20 @@ test-stage6:
 		tests/test_stage6_train.py \
 		tests/test_stage6_acceptance.py
 
+test-stage7:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_stage0_contract.py \
+		tests/test_curriculum.py \
+		tests/test_collector.py \
+		tests/test_collector_persistence.py \
+		tests/test_learner.py \
+		tests/test_checkpoint.py \
+		tests/test_stage6_train.py \
+		tests/test_stage7_acceptance.py \
+		tests/test_stage7_benchmark.py \
+		tests/test_stage7_evaluate.py \
+		tests/test_stage7_train.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
@@ -85,6 +99,9 @@ stage3-golden-update:
 
 stage6-smoke:
 	$(CPU_PYTHON) scripts/stage6_smoke.py
+
+stage7-smoke:
+	$(CPU_PYTHON) scripts/stage7_smoke.py
 
 test-focused:
 	$(CPU_PYTHON) -m pytest -q \
@@ -105,7 +122,13 @@ test-focused:
 		tests/test_learner.py \
 		tests/test_checkpoint.py \
 		tests/test_stage6_train.py \
-		tests/test_stage6_acceptance.py
+		tests/test_stage6_acceptance.py \
+		tests/test_stage0_contract.py \
+		tests/test_curriculum.py \
+		tests/test_stage7_acceptance.py \
+		tests/test_stage7_benchmark.py \
+		tests/test_stage7_evaluate.py \
+		tests/test_stage7_train.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py
@@ -123,6 +146,13 @@ bench-stage5:
 
 bench-stage6:
 	$(TRAIN_PYTHON) scripts/stage6_benchmark.py
+
+bench-stage7:
+	$(TRAIN_PYTHON) scripts/stage6_benchmark.py --platform gpu \
+		--batch-size 1024 --rollout-length 64 \
+		--num-epochs 4 --num-minibatches 64 --samples 1 \
+		--compute-dtype bfloat16 --seed 20260803 \
+		--stage7-curriculum
 
 # Local match between two reference bots under the competition ruleset
 match:

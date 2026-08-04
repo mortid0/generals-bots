@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -205,6 +206,110 @@ def test_value_objective_supports_clipped_and_unclipped_losses():
     assert ordinary.dtype == clipped.dtype == jnp.float32
 
 
+def test_mixed_opening_and_full_rollout_selects_distinct_value_streams():
+    opening = jnp.asarray([[False, True], [True, False]])
+    full_values = jnp.arange(8, dtype=jnp.float32).reshape((2, 2, 2))
+    opening_values = full_values + 100.0
+    full_bootstraps = full_values + 10.0
+    opening_bootstraps = full_values + 200.0
+    steps = SimpleNamespace(
+        rewards=jnp.zeros((2, 2, 2), dtype=jnp.float32),
+        opening_episode=opening,
+        values=C.CriticOutputs(full_values, opening_values),
+        bootstrap_values=C.CriticOutputs(
+            full_bootstraps, opening_bootstraps
+        ),
+    )
+
+    values, bootstraps = L._select_rollout_value_streams(steps)
+
+    expected_mask = np.broadcast_to(np.asarray(opening)[..., None], (2, 2, 2))
+    np.testing.assert_array_equal(
+        values,
+        np.where(expected_mask, opening_values, full_values),
+    )
+    np.testing.assert_array_equal(
+        bootstraps,
+        np.where(expected_mask, opening_bootstraps, full_bootstraps),
+    )
+
+
+def test_masked_value_objective_has_finite_empty_loss_and_zero_gradient():
+    predictions = jnp.asarray([2.0, -3.0], dtype=jnp.float32)
+    old_values = jnp.zeros_like(predictions)
+    returns = jnp.asarray([1.0, 1.0], dtype=jnp.float32)
+    empty = jnp.zeros((2,), dtype=bool)
+
+    def objective(value):
+        return L.masked_clipped_value_objective(
+            value, old_values, returns, empty, clip=0.2
+        )
+
+    assert float(objective(predictions)) == 0.0
+    np.testing.assert_array_equal(
+        jax.grad(objective)(predictions), np.zeros((2,), dtype=np.float32)
+    )
+
+
+@pytest.mark.parametrize("opening_sample", [False, True])
+def test_loss_updates_only_the_value_head_matching_the_phase(opening_sample):
+    config = L.PPOConfig(
+        compute_dtype="float32",
+        value_clip_epsilon=None,
+        value_loss_coefficient=1.0,
+        entropy_type_coefficient=0.0,
+        entropy_move_coefficient=0.0,
+        entropy_build_coefficient=0.0,
+        build_floor_coefficient=0.0,
+        num_epochs=1,
+        num_minibatches=1,
+        rollout_length=1,
+    )
+    actor_params = N.init_actor(jax.random.PRNGKey(40))
+    critic_params = C.init_critic(jax.random.PRNGKey(41))
+    actor_inputs = _actor_inputs()
+    critic_inputs = _critic_inputs()
+    actor_output = L.actor_forward_train(
+        actor_params, actor_inputs, jnp.float32
+    )
+    distribution = P.make_dist(
+        actor_output, actor_inputs.move_mask8, actor_inputs.build_mask
+    )
+    action = jnp.asarray(
+        [P.ENGINE_KIND_PASS, 0, 0, 0, 0], dtype=jnp.int32
+    )
+    critic_output = C.critic_forward(critic_params, critic_inputs)
+    selected_old = (
+        critic_output.opening_value
+        if opening_sample
+        else critic_output.full_value
+    )
+    batch = L.PPOMinibatch(
+        actor_inputs=jax.tree.map(lambda value: value[None], actor_inputs),
+        critic_inputs=jax.tree.map(lambda value: value[None], critic_inputs),
+        actions=action[None],
+        old_log_probs=P.log_prob(distribution, action)[None],
+        advantages=jnp.zeros((1,), dtype=jnp.float32),
+        returns=(selected_old + 1.0)[None],
+        old_values=selected_old[None],
+        opening_mask=jnp.asarray([opening_sample]),
+    )
+
+    gradient = jax.grad(
+        lambda params: L._loss(actor_params, params, batch, config)[0]
+    )(critic_params)
+    active = "opening" if opening_sample else "full"
+    inactive = "full" if opening_sample else "opening"
+    assert any(
+        bool(jnp.any(value != 0.0))
+        for value in jax.tree.leaves(gradient["heads"][active])
+    )
+    assert all(
+        bool(jnp.all(value == 0.0))
+        for value in jax.tree.leaves(gradient["heads"][inactive])
+    )
+
+
 def test_build_floor_is_legal_only_and_safe_for_ineligible_negative_infinity():
     log_probs = jnp.asarray(
         [math.log(0.01), math.log(0.03), -jnp.inf, -jnp.inf],
@@ -394,6 +499,7 @@ def test_bfloat16_compute_keeps_float32_outputs_and_master_parameters():
         advantages=jnp.zeros((1,), dtype=jnp.float32),
         returns=critic_output.full_value[None],
         old_values=critic_output.full_value[None],
+        opening_mask=jnp.zeros((1,), dtype=bool),
     )
     loss, diagnostics = L._loss(
         state.actor_params,
@@ -480,6 +586,9 @@ def test_diagnostics_keep_weighted_build_probability_and_minibatch_spikes():
         total_loss=ordinary,
         policy_loss=ordinary,
         value_loss=ordinary,
+        full_value_loss=ordinary,
+        opening_value_loss=ordinary,
+        opening_sample_frequency=jnp.asarray([0.25, 0.75]),
         entropy_type=ordinary,
         entropy_move=ordinary,
         entropy_build=ordinary,

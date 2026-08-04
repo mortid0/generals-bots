@@ -61,7 +61,12 @@ def _session(context):
         env=context.env,
         config=context.config,
         run_provenance=K.RunProvenance(initial_seed=S6.SEED),
-        curriculum_state={"version": 1, "stage": 6},
+        curriculum_state={
+            "version": 1,
+            "stage": 6,
+            "phase": 0,
+            "enabled": False,
+        },
         opponent_archive_metadata=[],
     )
 
@@ -70,6 +75,76 @@ def _session(context):
 def context():
     T.load_training_stack()
     return S6.make_smoke_context()
+
+
+def test_host_metrics_can_be_deferred_to_the_next_log_boundary(
+    context, monkeypatch
+):
+    session = _session(context)
+    current_update = T._update_step(session)
+    current_environment_steps = T._environment_steps(session)
+    environment_steps_per_update = (
+        T._batch_size(session) * session.config.rollout_length
+    )
+    next_update = current_update + 1
+
+    assert not T._should_materialize_next_update(
+        session,
+        log_interval=next_update + 1,
+        target_updates=next_update + 10,
+        target_environment_steps=None,
+    )
+    assert T._should_materialize_next_update(
+        session,
+        log_interval=next_update + 1,
+        target_updates=next_update,
+        target_environment_steps=None,
+    )
+    assert T._should_materialize_next_update(
+        session,
+        log_interval=next_update + 1,
+        target_updates=None,
+        target_environment_steps=(
+            current_environment_steps + environment_steps_per_update
+        ),
+    )
+    assert T._should_materialize_next_update(
+        session,
+        log_interval=next_update,
+        target_updates=next_update + 10,
+        target_environment_steps=None,
+    )
+
+    def unexpected_rollout_materialization(_):
+        raise AssertionError("host metrics were materialized")
+
+    diagnostic_calls = 0
+    real_diagnostics_record = T._diagnostics_record
+
+    def checked_diagnostics(diagnostics):
+        nonlocal diagnostic_calls
+        diagnostic_calls += 1
+        return real_diagnostics_record(diagnostics)
+
+    monkeypatch.setattr(
+        T, "_rollout_record", unexpected_rollout_materialization
+    )
+    monkeypatch.setattr(T, "_diagnostics_record", checked_diagnostics)
+    result = T.run_update(
+        session,
+        T.build_executables(session),
+        materialize_metrics=False,
+    )
+    assert "rollout" not in result.metrics
+    assert "diagnostics" not in result.metrics
+    assert diagnostic_calls == 1
+
+    nonfinite = result.diagnostics._replace(total_loss=np.float32(np.nan))
+    with pytest.raises(FloatingPointError, match="total_loss.*non-finite"):
+        T._diagnostics_record(nonfinite)
+
+    with pytest.raises(TypeError, match="materialize_metrics"):
+        T.run_update(session, materialize_metrics=1)
 
 
 def test_cli_requires_a_bounded_target_and_has_production_defaults():

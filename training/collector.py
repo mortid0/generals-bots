@@ -35,6 +35,7 @@ from generals.core.env import GeneralsEnv
 from generals.core.game import GameState
 from training import critic as C
 from training import critic_features as CF
+from training import curriculum as CU
 from training import features as F
 from training import memory as M
 from training import network as N
@@ -43,8 +44,8 @@ from training import symmetry as S
 from training import wire as W
 
 
-COLLECTOR_STATE_VERSION = 2
-SNAPSHOT_VERSION = 2
+COLLECTOR_STATE_VERSION = 3
+SNAPSHOT_VERSION = 3
 NUM_PLAYERS = 2
 TRUNCATION_BOOTSTRAP_CAPACITY = 32
 ACTOR_PARAMS_SHARED = "shared"
@@ -101,6 +102,11 @@ class CollectorState(NamedTuple):
     symmetries: jnp.ndarray
     episode_ids: jnp.ndarray
     episode_steps: jnp.ndarray
+    ever_contact: jnp.ndarray
+    contact_turn: jnp.ndarray
+    opening_episode: jnp.ndarray
+    episode_horizon: jnp.ndarray
+    episode_pbrs_scale: jnp.ndarray
 
 
 class RolloutStep(NamedTuple):
@@ -117,6 +123,18 @@ class RolloutStep(NamedTuple):
     env_actions: jnp.ndarray
     behavior_log_probs: jnp.ndarray
     rewards: jnp.ndarray
+    environment_rewards: jnp.ndarray
+    shaping_rewards: jnp.ndarray
+    opening_scores: jnp.ndarray
+    opening_episode: jnp.ndarray
+    ever_contact: jnp.ndarray
+    contact_turn: jnp.ndarray
+    first_contact_event: jnp.ndarray
+    potential_weight: jnp.ndarray
+    post_land: jnp.ndarray
+    new_cells: jnp.ndarray
+    reinforcement_moves: jnp.ndarray
+    active_mountain_count: jnp.ndarray
     values: C.CriticOutputs
     bootstrap_values: C.CriticOutputs
     terminated: jnp.ndarray
@@ -140,6 +158,18 @@ class _ScannedStep(NamedTuple):
     env_actions: jnp.ndarray
     behavior_log_probs: jnp.ndarray
     rewards: jnp.ndarray
+    environment_rewards: jnp.ndarray
+    shaping_rewards: jnp.ndarray
+    opening_scores: jnp.ndarray
+    opening_episode: jnp.ndarray
+    ever_contact: jnp.ndarray
+    contact_turn: jnp.ndarray
+    first_contact_event: jnp.ndarray
+    potential_weight: jnp.ndarray
+    post_land: jnp.ndarray
+    new_cells: jnp.ndarray
+    reinforcement_moves: jnp.ndarray
+    active_mountain_count: jnp.ndarray
     values: C.CriticOutputs
     truncation_values: C.CriticOutputs
     terminated: jnp.ndarray
@@ -155,6 +185,27 @@ class RolloutChunk(NamedTuple):
     final_state: CollectorState
     steps: RolloutStep
     final_values: C.CriticOutputs
+
+
+class _MoveDiagnostics(NamedTuple):
+    """Compact privileged diagnostics for both physical player actions."""
+
+    new_cells: jnp.ndarray
+    reinforcement_moves: jnp.ndarray
+
+
+class _CurriculumTransition(NamedTuple):
+    """Shared leaf semantics for one post-environment training transition."""
+
+    successor_contacts: CU.ContactState
+    first_contact_event: jnp.ndarray
+    shaping_rewards: jnp.ndarray
+    opening_scores: jnp.ndarray
+    training_rewards: jnp.ndarray
+    new_cells: jnp.ndarray
+    reinforcement_moves: jnp.ndarray
+    current_potential_weight: jnp.ndarray
+    active_mountain_count: jnp.ndarray
 
 
 @jax.tree_util.register_pytree_node_class
@@ -424,6 +475,11 @@ def _validate_collector_state(state: CollectorState) -> int:
         "symmetries": state.symmetries,
         "episode_ids": state.episode_ids,
         "episode_steps": state.episode_steps,
+        "ever_contact": state.ever_contact,
+        "contact_turn": state.contact_turn,
+        "opening_episode": state.opening_episode,
+        "episode_horizon": state.episode_horizon,
+        "episode_pbrs_scale": state.episode_pbrs_scale,
     }
     for name, value in vector_fields.items():
         if value.shape != (batch_size,):
@@ -444,6 +500,34 @@ def _validate_collector_state(state: CollectorState) -> int:
         raise TypeError("collector episode_ids must have dtype int32")
     if state.episode_steps.dtype != jnp.int32:
         raise TypeError("collector episode_steps must have dtype int32")
+    if state.ever_contact.dtype != jnp.bool_:
+        raise TypeError("collector ever_contact must have dtype bool")
+    if state.contact_turn.dtype != jnp.int32:
+        raise TypeError("collector contact_turn must have dtype int32")
+    if state.opening_episode.dtype != jnp.bool_:
+        raise TypeError("collector opening_episode must have dtype bool")
+    if state.episode_horizon.dtype != jnp.int32:
+        raise TypeError("collector episode_horizon must have dtype int32")
+    if state.episode_pbrs_scale.dtype != jnp.float32:
+        raise TypeError("collector episode_pbrs_scale must have dtype float32")
+    if not isinstance(state.contact_turn, jax.core.Tracer):
+        concrete_contact_turn = np.asarray(jax.device_get(state.contact_turn))
+        concrete_contact = np.asarray(jax.device_get(state.ever_contact))
+        if np.any(concrete_contact_turn < -1):
+            raise ValueError("collector contact_turn must be -1 or nonnegative")
+        if np.any((concrete_contact_turn == -1) != ~concrete_contact):
+            raise ValueError(
+                "collector contact_turn must be -1 exactly before contact"
+            )
+    if not isinstance(state.episode_horizon, jax.core.Tracer):
+        if np.any(np.asarray(jax.device_get(state.episode_horizon)) <= 0):
+            raise ValueError("collector episode_horizon must be positive")
+    if not isinstance(state.episode_pbrs_scale, jax.core.Tracer):
+        concrete_scale = np.asarray(jax.device_get(state.episode_pbrs_scale))
+        if np.any(~np.isfinite(concrete_scale)) or np.any(concrete_scale < 0.0):
+            raise ValueError(
+                "collector episode_pbrs_scale must be finite and nonnegative"
+            )
     return batch_size
 
 
@@ -453,6 +537,9 @@ def initialize_from_pool(
     *,
     num_envs: int | None = None,
     symmetries: jnp.ndarray | None = None,
+    curriculum_config: CU.OpeningCurriculumConfig | None = None,
+    runtime: CU.CurriculumRuntime | None = None,
+    full_horizon: int = 1200,
 ) -> CollectorState:
     """Create independent frame-zero collector lanes from pool members.
 
@@ -467,6 +554,16 @@ def initialize_from_pool(
         raise ValueError(
             f"num_envs must be an integer in 1..{pool_size}, got {num_envs!r}"
         )
+    if curriculum_config is not None and not isinstance(
+        curriculum_config, CU.OpeningCurriculumConfig
+    ):
+        raise TypeError(
+            "curriculum_config must be an OpeningCurriculumConfig or None"
+        )
+    if runtime is not None and not isinstance(runtime, CU.CurriculumRuntime):
+        raise TypeError("runtime must be a CurriculumRuntime or None")
+    if type(full_horizon) is not int or full_horizon <= 0:
+        raise ValueError("full_horizon must be a positive integer")
 
     states = jax.tree.map(lambda value: value[:num_envs], pool)
     next_pool_indices = (
@@ -501,6 +598,31 @@ def initialize_from_pool(
         if symmetries.dtype != jnp.int32:
             raise TypeError("symmetries must have dtype int32")
 
+    static_curriculum = (
+        CU.OpeningCurriculumConfig()
+        if curriculum_config is None
+        else curriculum_config
+    )
+    active_runtime = CU.validate_runtime(
+        CU.disabled_runtime(0.999) if runtime is None else runtime
+    )
+    episode_keys = jrandom.split(
+        jrandom.fold_in(symmetry_key, 0x53544737), num_envs
+    )
+    assignments = jax.vmap(
+        lambda assignment_key: CU.sample_episode(
+            assignment_key,
+            active_runtime,
+            static_curriculum,
+            full_horizon,
+        )
+    )(episode_keys)
+    contacts = jax.vmap(CU.update_contact)(
+        jnp.zeros((num_envs,), dtype=jnp.bool_),
+        jnp.full((num_envs,), -1, dtype=jnp.int32),
+        states,
+    )
+
     collector_state = CollectorState(
         game_state=states,
         observations=observations,
@@ -509,6 +631,13 @@ def initialize_from_pool(
         symmetries=symmetries,
         episode_ids=jnp.zeros((num_envs,), dtype=jnp.int32),
         episode_steps=jnp.zeros((num_envs,), dtype=jnp.int32),
+        ever_contact=contacts.ever_contact,
+        contact_turn=contacts.contact_turn,
+        opening_episode=assignments.opening_episode,
+        episode_horizon=assignments.horizon,
+        episode_pbrs_scale=jnp.full(
+            (num_envs,), active_runtime.pbrs_scale, dtype=jnp.float32
+        ),
     )
     _validate_collector_state(collector_state)
     return collector_state
@@ -779,6 +908,133 @@ def _critic_values(
     )(transformed)
 
 
+def _move_diagnostics_one_game(current, successor, actions):
+    directions = jnp.asarray(game.DIRECTIONS, dtype=jnp.int32)
+    height, width = current.armies.shape
+
+    def one_player(seat, action):
+        direction = jnp.clip(action[3], 0, directions.shape[0] - 1)
+        destination = action[1:3] + directions[direction]
+        row, col = destination
+        valid = (
+            (action[0] == P.ENGINE_KIND_MOVE)
+            & (row >= 0)
+            & (row < current.grid_dims[0])
+            & (col >= 0)
+            & (col < current.grid_dims[1])
+        )
+        safe_row = jnp.clip(row, 0, height - 1)
+        safe_col = jnp.clip(col, 0, width - 1)
+        was_owned = current.ownership[seat, safe_row, safe_col]
+        is_owned = successor.ownership[seat, safe_row, safe_col]
+        return _MoveDiagnostics(
+            new_cells=valid & ~was_owned & is_owned,
+            reinforcement_moves=valid & was_owned,
+        )
+
+    return jax.vmap(one_player)(
+        jnp.arange(NUM_PLAYERS, dtype=jnp.int32), actions
+    )
+
+
+def _curriculum_transition(
+    state: CollectorState,
+    timestep,
+    env_actions,
+    curriculum_config: CU.OpeningCurriculumConfig,
+    runtime: CU.CurriculumRuntime,
+) -> _CurriculumTransition:
+    """Compute shared Stage 7 reward and diagnostic leaf semantics.
+
+    The compiled collector and eager sequencing oracle intentionally retain
+    separate orchestration. Keeping this pure post-environment block shared
+    prevents their curriculum formulas and boundary rules from drifting.
+    """
+    reset = timestep.terminated | timestep.truncated
+    successor_contacts = jax.vmap(CU.update_contact)(
+        state.ever_contact,
+        state.contact_turn,
+        timestep.last_state,
+    )
+    current_potentials = jax.vmap(
+        lambda physical, contacted, contact_turn, scale: CU.land_potential(
+            physical,
+            contacted,
+            contact_turn,
+            curriculum_config,
+            scale=scale,
+        )
+    )(
+        state.game_state,
+        state.ever_contact,
+        state.contact_turn,
+        state.episode_pbrs_scale,
+    )
+    successor_potentials = jax.vmap(
+        lambda physical, contacted, contact_turn, scale: CU.land_potential(
+            physical,
+            contacted,
+            contact_turn,
+            curriculum_config,
+            scale=scale,
+        )
+    )(
+        timestep.last_state,
+        successor_contacts.ever_contact,
+        successor_contacts.contact_turn,
+        state.episode_pbrs_scale,
+    )
+    shaping_boundary = timestep.terminated | (
+        timestep.truncated & state.opening_episode
+    )
+    shaping_rewards = jax.vmap(
+        lambda current, successor, boundary: CU.pbrs_delta(
+            current,
+            successor,
+            runtime.gamma,
+            boundary=boundary,
+        )
+    )(current_potentials, successor_potentials, shaping_boundary)
+    opening_boundary = state.opening_episode & reset
+    opening_scores = jnp.where(
+        opening_boundary[:, None],
+        jax.vmap(CU.opening_score)(timestep.last_state),
+        0.0,
+    )
+    base_rewards = jnp.where(
+        state.opening_episode[:, None], opening_scores, timestep.reward
+    )
+    move_diagnostics = jax.vmap(_move_diagnostics_one_game)(
+        state.game_state, timestep.last_state, env_actions
+    )
+    current_potential_weight = jax.vmap(
+        lambda physical, contacted, contact_turn: CU.potential_weight(
+            physical.time, contacted, contact_turn, curriculum_config
+        )
+    )(state.game_state, state.ever_contact, state.contact_turn)
+    active_mountain_count = jax.vmap(
+        lambda physical: jnp.sum(
+            CU.active_mask(physical) & physical.mountains,
+            dtype=jnp.int32,
+        )
+    )(state.game_state)
+    return _CurriculumTransition(
+        successor_contacts=successor_contacts,
+        first_contact_event=(
+            ~state.ever_contact & successor_contacts.ever_contact
+        ) | (
+            (state.episode_steps == jnp.int32(0)) & state.ever_contact
+        ),
+        shaping_rewards=shaping_rewards,
+        opening_scores=opening_scores,
+        training_rewards=base_rewards + shaping_rewards,
+        new_cells=move_diagnostics.new_cells,
+        reinforcement_moves=move_diagnostics.reinforcement_moves,
+        current_potential_weight=current_potential_weight,
+        active_mountain_count=active_mountain_count,
+    )
+
+
 def collector_step(
     env: GeneralsEnv,
     actor_params,
@@ -790,6 +1046,8 @@ def collector_step(
     critic_apply: CriticApply = C.critic_forward,
     actor_params_mode: str = ACTOR_PARAMS_SHARED,
     truncation_bootstrap_capacity: int = TRUNCATION_BOOTSTRAP_CAPACITY,
+    curriculum_config: CU.OpeningCurriculumConfig | None = None,
+    runtime: CU.CurriculumRuntime | None = None,
 ) -> tuple[CollectorState, _ScannedStep]:
     """Pure one-turn transition shared by the jitted and Python collectors."""
     _validate_actor_params_mode(actor_params_mode)
@@ -798,6 +1056,15 @@ def collector_step(
         or truncation_bootstrap_capacity <= 0
     ):
         raise ValueError("truncation_bootstrap_capacity must be a positive int")
+    if curriculum_config is None:
+        curriculum_config = CU.OpeningCurriculumConfig()
+    elif not isinstance(curriculum_config, CU.OpeningCurriculumConfig):
+        raise TypeError(
+            "curriculum_config must be an OpeningCurriculumConfig or None"
+        )
+    runtime = CU.validate_runtime(
+        CU.disabled_runtime(0.999) if runtime is None else runtime
+    )
     _validate_collector_state(state)
     actual_pool_size = _pool_size(pool)
     if actual_pool_size != env.pool_size:
@@ -816,10 +1083,14 @@ def collector_step(
         actor_inputs, state.symmetries
     )
 
-    split_keys = jax.vmap(lambda key: jrandom.split(key, 4))(state.rng_keys)
+    split_keys = jax.vmap(lambda key: jrandom.split(key, 5))(state.rng_keys)
     next_rng_keys = split_keys[:, 0]
     symmetry_keys = split_keys[:, 1]
-    action_keys = split_keys[:, 2:]
+    # Preserve the frozen Stage 5 four-way allocation: next, symmetry, and
+    # both seat-action streams remain indices 0..3. Stage 7 consumes only the
+    # new fifth key for the next episode assignment.
+    action_keys = split_keys[:, 2:4]
+    episode_keys = split_keys[:, 4]
     actions, behavior_log_probs = jax.vmap(
         lambda inputs, keys: _policy_one_game(
             policy_apply,
@@ -845,15 +1116,38 @@ def collector_step(
         state.observed_memories,
         state.symmetries,
     )
+    effective_horizon = jnp.where(
+        state.opening_episode,
+        state.episode_horizon,
+        jnp.int32(env.truncation),
+    )
     timestep, next_game_state = jax.vmap(
-        env.step, in_axes=(0, 0, None)
-    )(state.game_state, env_actions, pool)
+        lambda game_state, player_actions, horizon: env.step(
+            game_state,
+            player_actions,
+            pool,
+            truncation_override=horizon,
+        )
+    )(state.game_state, env_actions, effective_horizon)
 
-    # Only truncations need the old episode's post-action value. Sparse,
+    reset = timestep.terminated | timestep.truncated
+    curriculum_transition = _curriculum_transition(
+        state,
+        timestep,
+        env_actions,
+        curriculum_config,
+        runtime,
+    )
+    successor_contacts = curriculum_transition.successor_contacts
+
+    # Only full-game truncations need the old episode's post-action value.
+    # Opening cutoffs are task terminals carrying their own land score and
+    # therefore bootstrap the opening head with exactly zero. Sparse,
     # desynchronized truncations are compacted into a small static critic batch.
     # A correctness-preserving full-batch branch handles synchronized overflow.
     zero_values = jax.tree.map(jnp.zeros_like, values)
-    truncation_count = jnp.sum(timestep.truncated, dtype=jnp.int32)
+    bootstrap_truncated = timestep.truncated & ~state.opening_episode
+    truncation_count = jnp.sum(bootstrap_truncated, dtype=jnp.int32)
     sparse_capacity = min(
         truncation_bootstrap_capacity, state.game_state.armies.shape[0]
     )
@@ -879,14 +1173,14 @@ def collector_step(
             current_memories,
             state.symmetries,
         )
-        mask = timestep.truncated[:, None]
+        mask = bootstrap_truncated[:, None]
         return jax.tree.map(
             lambda value: jnp.where(mask, value, 0.0), last_values
         )
 
     def evaluate_sparse_batch(_):
         indices = jnp.nonzero(
-            timestep.truncated,
+            bootstrap_truncated,
             size=sparse_capacity,
             fill_value=0,
         )[0]
@@ -928,7 +1222,6 @@ def collector_step(
     )
 
     next_observations = W.encode_wire(timestep.observation)
-    reset = timestep.terminated | timestep.truncated
     reset_symmetries = jax.vmap(
         lambda key: jrandom.randint(
             key,
@@ -962,6 +1255,28 @@ def collector_step(
     completed_lengths = jnp.where(
         reset, state.episode_steps + jnp.int32(1), jnp.int32(0)
     )
+    reset_contacts = jax.vmap(CU.update_contact)(
+        jnp.zeros_like(state.ever_contact),
+        jnp.full_like(state.contact_turn, -1),
+        next_game_state,
+    )
+    next_ever_contact = jnp.where(
+        reset, reset_contacts.ever_contact, successor_contacts.ever_contact
+    )
+    next_contact_turn = jnp.where(
+        reset, reset_contacts.contact_turn, successor_contacts.contact_turn
+    )
+    episode_candidates = jax.vmap(
+        lambda key: CU.sample_episode(
+            key, runtime, curriculum_config, env.truncation
+        )
+    )(episode_keys)
+    next_opening_episode = jnp.where(
+        reset, episode_candidates.opening_episode, state.opening_episode
+    )
+    next_episode_horizon = jnp.where(
+        reset, episode_candidates.horizon, state.episode_horizon
+    )
     next_state = CollectorState(
         game_state=next_game_state,
         observations=next_observations,
@@ -975,6 +1290,15 @@ def collector_step(
             jnp.int32(0),
             state.episode_steps + jnp.int32(1),
         ),
+        ever_contact=next_ever_contact,
+        contact_turn=next_contact_turn,
+        opening_episode=next_opening_episode,
+        episode_horizon=next_episode_horizon,
+        episode_pbrs_scale=jnp.where(
+            reset,
+            jnp.asarray(runtime.pbrs_scale, dtype=jnp.float32),
+            state.episode_pbrs_scale,
+        ),
     )
     scanned = _ScannedStep(
         game_state=state.game_state,
@@ -987,7 +1311,19 @@ def collector_step(
         actions=actions,
         env_actions=env_actions,
         behavior_log_probs=behavior_log_probs,
-        rewards=timestep.reward,
+        rewards=curriculum_transition.training_rewards,
+        environment_rewards=timestep.reward,
+        shaping_rewards=curriculum_transition.shaping_rewards,
+        opening_scores=curriculum_transition.opening_scores,
+        opening_episode=state.opening_episode,
+        ever_contact=state.ever_contact,
+        contact_turn=state.contact_turn,
+        first_contact_event=curriculum_transition.first_contact_event,
+        potential_weight=curriculum_transition.current_potential_weight,
+        post_land=timestep.info.land,
+        new_cells=curriculum_transition.new_cells,
+        reinforcement_moves=curriculum_transition.reinforcement_moves,
+        active_mountain_count=curriculum_transition.active_mountain_count,
         values=values,
         truncation_values=truncation_values,
         terminated=timestep.terminated,
@@ -1038,6 +1374,18 @@ def _finish_chunk(
         env_actions=scanned.env_actions,
         behavior_log_probs=scanned.behavior_log_probs,
         rewards=scanned.rewards,
+        environment_rewards=scanned.environment_rewards,
+        shaping_rewards=scanned.shaping_rewards,
+        opening_scores=scanned.opening_scores,
+        opening_episode=scanned.opening_episode,
+        ever_contact=scanned.ever_contact,
+        contact_turn=scanned.contact_turn,
+        first_contact_event=scanned.first_contact_event,
+        potential_weight=scanned.potential_weight,
+        post_land=scanned.post_land,
+        new_cells=scanned.new_cells,
+        reinforcement_moves=scanned.reinforcement_moves,
+        active_mountain_count=scanned.active_mountain_count,
         values=scanned.values,
         bootstrap_values=bootstrap_values,
         terminated=scanned.terminated,
@@ -1061,6 +1409,7 @@ def make_rollout_chunk(
     critic_apply: CriticApply = C.critic_forward,
     actor_params_mode: str = ACTOR_PARAMS_SHARED,
     truncation_bootstrap_capacity: int = TRUNCATION_BOOTSTRAP_CAPACITY,
+    curriculum_config: CU.OpeningCurriculumConfig | None = None,
 ):
     """Return one ``jax.jit``-compiled ``vmap``/``lax.scan`` rollout chunk."""
     if not isinstance(env, GeneralsEnv):
@@ -1073,8 +1422,15 @@ def make_rollout_chunk(
         or truncation_bootstrap_capacity <= 0
     ):
         raise ValueError("truncation_bootstrap_capacity must be a positive int")
+    if curriculum_config is None:
+        curriculum_config = CU.OpeningCurriculumConfig()
+    elif not isinstance(curriculum_config, CU.OpeningCurriculumConfig):
+        raise TypeError(
+            "curriculum_config must be an OpeningCurriculumConfig or None"
+        )
+    default_runtime = CU.disabled_runtime(0.999)
 
-    def rollout(actor_params, critic_params, state, pool):
+    def rollout(actor_params, critic_params, state, pool, runtime):
         def scan_step(carry, _):
             return collector_step(
                 env,
@@ -1086,6 +1442,8 @@ def make_rollout_chunk(
                 critic_apply=critic_apply,
                 actor_params_mode=actor_params_mode,
                 truncation_bootstrap_capacity=truncation_bootstrap_capacity,
+                curriculum_config=curriculum_config,
+                runtime=runtime,
             )
 
         final_state, scanned = jax.lax.scan(
@@ -1103,7 +1461,39 @@ def make_rollout_chunk(
         )
         return _finish_chunk(final_state, scanned, final_values)
 
-    return jax.jit(rollout)
+    compiled = jax.jit(rollout)
+    compiled_default = jax.jit(
+        lambda actor_params, critic_params, state, pool: rollout(
+            actor_params,
+            critic_params,
+            state,
+            pool,
+            default_runtime,
+        )
+    )
+
+    def collect(actor_params, critic_params, state, pool, runtime=None):
+        active_runtime = default_runtime if runtime is None else runtime
+        active_runtime = CU.validate_runtime(active_runtime)
+        return compiled(actor_params, critic_params, state, pool, active_runtime)
+
+    def lower(actor_params, critic_params, state, pool, runtime=None):
+        if runtime is None:
+            return compiled_default.lower(
+                actor_params, critic_params, state, pool
+            )
+        return compiled.lower(
+            actor_params,
+            critic_params,
+            state,
+            pool,
+            CU.validate_runtime(runtime),
+        )
+
+    # Stage 5/6 benchmark harnesses use the standard jitted-callable lowering
+    # surface. Preserve it while retaining the optional Stage 7 runtime input.
+    collect.lower = lower
+    return collect
 
 
 def _reference_step(
@@ -1116,6 +1506,8 @@ def _reference_step(
     policy_apply: PolicyApply,
     critic_apply: CriticApply,
     actor_params_mode: str,
+    curriculum_config: CU.OpeningCurriculumConfig,
+    runtime: CU.CurriculumRuntime,
 ) -> tuple[CollectorState, _ScannedStep]:
     """Independent eager sequencing oracle for one collector transition.
 
@@ -1144,10 +1536,11 @@ def _reference_step(
         actor_inputs, state.symmetries
     )
 
-    split_keys = jax.vmap(lambda key: jrandom.split(key, 4))(state.rng_keys)
+    split_keys = jax.vmap(lambda key: jrandom.split(key, 5))(state.rng_keys)
     next_rng_keys = split_keys[:, 0]
     symmetry_keys = split_keys[:, 1]
-    action_keys = split_keys[:, 2:]
+    action_keys = split_keys[:, 2:4]
+    episode_keys = split_keys[:, 4]
     actions, behavior_log_probs = jax.vmap(
         lambda inputs, keys: _policy_one_game(
             policy_apply,
@@ -1170,9 +1563,28 @@ def _reference_step(
         state.observed_memories,
         state.symmetries,
     )
+    effective_horizon = jnp.where(
+        state.opening_episode,
+        state.episode_horizon,
+        jnp.int32(env.truncation),
+    )
     timestep, next_game_state = jax.vmap(
-        env.step, in_axes=(0, 0, None)
-    )(state.game_state, env_actions, pool)
+        lambda game_state, player_actions, horizon: env.step(
+            game_state,
+            player_actions,
+            pool,
+            truncation_override=horizon,
+        )
+    )(state.game_state, env_actions, effective_horizon)
+    reset = timestep.terminated | timestep.truncated
+    curriculum_transition = _curriculum_transition(
+        state,
+        timestep,
+        env_actions,
+        curriculum_config,
+        runtime,
+    )
+    successor_contacts = curriculum_transition.successor_contacts
 
     last_observations = W.encode_wire(_observe_both(timestep.last_state))
     last_memories = M.update(current_memories, last_observations)
@@ -1187,14 +1599,15 @@ def _reference_step(
         last_observed_memories,
         state.symmetries,
     )
-    truncation_mask = timestep.truncated[:, None]
+    truncation_mask = (
+        timestep.truncated & ~state.opening_episode
+    )[:, None]
     truncation_values = jax.tree.map(
         lambda value: jnp.where(truncation_mask, value, 0.0),
         last_values,
     )
 
     next_observations = W.encode_wire(timestep.observation)
-    reset = timestep.terminated | timestep.truncated
     reset_symmetries = jax.vmap(
         lambda key: jrandom.randint(
             key,
@@ -1226,6 +1639,16 @@ def _reference_step(
     completed_lengths = jnp.where(
         reset, state.episode_steps + jnp.int32(1), jnp.int32(0)
     )
+    reset_contacts = jax.vmap(CU.update_contact)(
+        jnp.zeros_like(state.ever_contact),
+        jnp.full_like(state.contact_turn, -1),
+        next_game_state,
+    )
+    episode_candidates = jax.vmap(
+        lambda key: CU.sample_episode(
+            key, runtime, curriculum_config, env.truncation
+        )
+    )(episode_keys)
     next_state = CollectorState(
         game_state=next_game_state,
         observations=next_observations,
@@ -1237,6 +1660,27 @@ def _reference_step(
             reset,
             jnp.int32(0),
             state.episode_steps + jnp.int32(1),
+        ),
+        ever_contact=jnp.where(
+            reset,
+            reset_contacts.ever_contact,
+            successor_contacts.ever_contact,
+        ),
+        contact_turn=jnp.where(
+            reset,
+            reset_contacts.contact_turn,
+            successor_contacts.contact_turn,
+        ),
+        opening_episode=jnp.where(
+            reset, episode_candidates.opening_episode, state.opening_episode
+        ),
+        episode_horizon=jnp.where(
+            reset, episode_candidates.horizon, state.episode_horizon
+        ),
+        episode_pbrs_scale=jnp.where(
+            reset,
+            jnp.asarray(runtime.pbrs_scale, dtype=jnp.float32),
+            state.episode_pbrs_scale,
         ),
     )
     scanned = _ScannedStep(
@@ -1250,7 +1694,19 @@ def _reference_step(
         actions=actions,
         env_actions=env_actions,
         behavior_log_probs=behavior_log_probs,
-        rewards=timestep.reward,
+        rewards=curriculum_transition.training_rewards,
+        environment_rewards=timestep.reward,
+        shaping_rewards=curriculum_transition.shaping_rewards,
+        opening_scores=curriculum_transition.opening_scores,
+        opening_episode=state.opening_episode,
+        ever_contact=state.ever_contact,
+        contact_turn=state.contact_turn,
+        first_contact_event=curriculum_transition.first_contact_event,
+        potential_weight=curriculum_transition.current_potential_weight,
+        post_land=timestep.info.land,
+        new_cells=curriculum_transition.new_cells,
+        reinforcement_moves=curriculum_transition.reinforcement_moves,
+        active_mountain_count=curriculum_transition.active_mountain_count,
         values=values,
         truncation_values=truncation_values,
         terminated=timestep.terminated,
@@ -1274,6 +1730,8 @@ def collect_reference(
     critic_apply: CriticApply = C.critic_forward,
     actor_params_mode: str = ACTOR_PARAMS_SHARED,
     truncation_bootstrap_capacity: int = TRUNCATION_BOOTSTRAP_CAPACITY,
+    curriculum_config: CU.OpeningCurriculumConfig | None = None,
+    runtime: CU.CurriculumRuntime | None = None,
 ) -> RolloutChunk:
     """Non-jitted Python-loop oracle with independent step sequencing."""
     if type(rollout_length) is not int or rollout_length <= 0:
@@ -1284,6 +1742,15 @@ def collect_reference(
         or truncation_bootstrap_capacity <= 0
     ):
         raise ValueError("truncation_bootstrap_capacity must be a positive int")
+    if curriculum_config is None:
+        curriculum_config = CU.OpeningCurriculumConfig()
+    elif not isinstance(curriculum_config, CU.OpeningCurriculumConfig):
+        raise TypeError(
+            "curriculum_config must be an OpeningCurriculumConfig or None"
+        )
+    runtime = CU.validate_runtime(
+        CU.disabled_runtime(0.999) if runtime is None else runtime
+    )
     scanned_steps = []
     carry = state
     for _ in range(rollout_length):
@@ -1296,6 +1763,8 @@ def collect_reference(
             policy_apply=policy_apply,
             critic_apply=critic_apply,
             actor_params_mode=actor_params_mode,
+            curriculum_config=curriculum_config,
+            runtime=runtime,
         )
         scanned_steps.append(scanned)
     stacked = jax.tree.map(

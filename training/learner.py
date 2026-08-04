@@ -32,7 +32,7 @@ from training import symmetry as S
 
 LEARNER_STATE_VERSION = 1
 OPTIMIZER_STATE_VERSION = 1
-PPO_OBJECTIVE_VERSION = 1
+PPO_OBJECTIVE_VERSION = 2
 MIXED_PRECISION_POLICY_VERSION = 1
 _UINT32_MASK = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
@@ -260,12 +260,16 @@ class PPOMinibatch(NamedTuple):
     advantages: jnp.ndarray
     returns: jnp.ndarray
     old_values: jnp.ndarray
+    opening_mask: jnp.ndarray
 
 
 class LossDiagnostics(NamedTuple):
     total_loss: jnp.ndarray
     policy_loss: jnp.ndarray
     value_loss: jnp.ndarray
+    full_value_loss: jnp.ndarray
+    opening_value_loss: jnp.ndarray
+    opening_sample_frequency: jnp.ndarray
     entropy_type: jnp.ndarray
     entropy_move: jnp.ndarray
     entropy_build: jnp.ndarray
@@ -284,6 +288,9 @@ class PPODiagnostics(NamedTuple):
     total_loss: jnp.ndarray
     policy_loss: jnp.ndarray
     value_loss: jnp.ndarray
+    full_value_loss: jnp.ndarray
+    opening_value_loss: jnp.ndarray
+    opening_sample_frequency: jnp.ndarray
     entropy_type: jnp.ndarray
     entropy_move: jnp.ndarray
     entropy_build: jnp.ndarray
@@ -470,6 +477,54 @@ def clipped_value_objective(predictions, old_values, returns, clip):
         clipped = jnp.square(clipped_predictions - returns)
         selected = jnp.maximum(raw, clipped)
     return jnp.float32(0.5) * jnp.mean(selected, dtype=jnp.float32)
+
+
+def masked_clipped_value_objective(
+    predictions,
+    old_values,
+    returns,
+    mask,
+    clip,
+):
+    """Clipped half-MSE over one value head, with a finite empty mask.
+
+    Opening and full-game samples share minibatches, but their value targets
+    are semantically distinct.  Masking the per-sample errors before the
+    reduction makes an absent phase contribute exactly zero loss and exactly
+    zero gradient to that phase's head.
+    """
+    predictions = jnp.asarray(predictions, dtype=jnp.float32)
+    old_values = jnp.asarray(old_values, dtype=jnp.float32)
+    returns = jnp.asarray(returns, dtype=jnp.float32)
+    mask = jnp.asarray(mask, dtype=bool)
+    if not (
+        predictions.shape
+        == old_values.shape
+        == returns.shape
+        == mask.shape
+    ):
+        raise ValueError(
+            "value predictions, old values, returns, and mask must have "
+            "identical shapes"
+        )
+
+    raw = jnp.square(predictions - returns)
+    if clip is None:
+        selected = raw
+    else:
+        clipped_predictions = old_values + jnp.clip(
+            predictions - old_values, -clip, clip
+        )
+        clipped = jnp.square(clipped_predictions - returns)
+        selected = jnp.maximum(raw, clipped)
+    count = jnp.sum(mask.astype(jnp.float32), dtype=jnp.float32)
+    error_sum = jnp.sum(
+        jnp.where(mask, selected, jnp.float32(0.0)),
+        dtype=jnp.float32,
+    )
+    return jnp.float32(0.5) * error_sum / jnp.maximum(
+        count, jnp.float32(1.0)
+    )
 
 
 def build_probability_floor_loss(
@@ -678,7 +733,44 @@ def _sample_shape(steps: R.RolloutStep):
     shape = steps.rewards.shape
     if len(shape) != 3 or shape[-1] != R.NUM_PLAYERS:
         raise ValueError(f"rollout rewards must have shape (T,B,2), got {shape}")
+    expected_opening_shape = shape[:-1]
+    if steps.opening_episode.shape != expected_opening_shape:
+        raise ValueError(
+            "rollout opening_episode must have shape "
+            f"{expected_opening_shape}, got {steps.opening_episode.shape}"
+        )
+    if steps.opening_episode.dtype != jnp.bool_:
+        raise TypeError("rollout opening_episode must have dtype bool")
     return shape[0], shape[1], shape[0] * shape[1] * shape[2]
+
+
+def _select_rollout_value_streams(steps: R.RolloutStep):
+    """Select the full/opening baseline and bootstrap for every sample."""
+    _sample_shape(steps)
+    expected = steps.rewards.shape
+    value_fields = {
+        "full values": steps.values.full_value,
+        "opening values": steps.values.opening_value,
+        "full bootstrap values": steps.bootstrap_values.full_value,
+        "opening bootstrap values": steps.bootstrap_values.opening_value,
+    }
+    for name, value in value_fields.items():
+        if value.shape != expected:
+            raise ValueError(
+                f"rollout {name} must have shape {expected}, got {value.shape}"
+            )
+    opening = steps.opening_episode[..., None]
+    values = jnp.where(
+        opening,
+        steps.values.opening_value,
+        steps.values.full_value,
+    )
+    bootstrap_values = jnp.where(
+        opening,
+        steps.bootstrap_values.opening_value,
+        steps.bootstrap_values.full_value,
+    )
+    return values, bootstrap_values
 
 
 def gather_minibatch(
@@ -729,6 +821,11 @@ def gather_minibatch(
     )
 
     flat = lambda value: value.reshape((-1,) + value.shape[3:])
+    opening_mask = jnp.broadcast_to(
+        steps.opening_episode[..., None], steps.rewards.shape
+    ).reshape(-1)[flat_indices]
+    full_old_values = steps.values.full_value.reshape(-1)[flat_indices]
+    opening_old_values = steps.values.opening_value.reshape(-1)[flat_indices]
     return PPOMinibatch(
         actor_inputs=actor_inputs,
         critic_inputs=critic_inputs,
@@ -736,7 +833,10 @@ def gather_minibatch(
         old_log_probs=flat(steps.behavior_log_probs)[flat_indices],
         advantages=jnp.asarray(normalized_advantages).reshape(-1)[flat_indices],
         returns=jnp.asarray(returns).reshape(-1)[flat_indices],
-        old_values=steps.values.full_value.reshape(-1)[flat_indices],
+        old_values=jnp.where(
+            opening_mask, opening_old_values, full_old_values
+        ),
+        opening_mask=opening_mask,
     )
 
 
@@ -770,7 +870,13 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
             critic_params, inputs, compute_dtype
         )
     )(batch.critic_inputs)
-    predictions = critic_outputs.full_value.astype(jnp.float32)
+    full_predictions = critic_outputs.full_value.astype(jnp.float32)
+    opening_predictions = critic_outputs.opening_value.astype(jnp.float32)
+    opening_mask = jnp.asarray(batch.opening_mask, dtype=bool)
+    full_mask = ~opening_mask
+    predictions = jnp.where(
+        opening_mask, opening_predictions, full_predictions
+    )
 
     policy_loss, ratios, clipped = clipped_policy_objective(
         new_log_probs,
@@ -781,11 +887,26 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
     log_ratio = new_log_probs.astype(jnp.float32) - batch.old_log_probs.astype(
         jnp.float32
     )
-    value_loss = clipped_value_objective(
-        predictions,
+    full_value_loss = masked_clipped_value_objective(
+        full_predictions,
         batch.old_values,
         batch.returns,
+        full_mask,
         config.value_clip_epsilon,
+    )
+    opening_value_loss = masked_clipped_value_objective(
+        opening_predictions,
+        batch.old_values,
+        batch.returns,
+        opening_mask,
+        config.value_clip_epsilon,
+    )
+    opening_sample_frequency = jnp.mean(
+        opening_mask.astype(jnp.float32), dtype=jnp.float32
+    )
+    value_loss = (
+        (jnp.float32(1.0) - opening_sample_frequency) * full_value_loss
+        + opening_sample_frequency * opening_value_loss
     )
     mean_entropies = jnp.mean(entropies.astype(jnp.float32), axis=0)
     entropy_bonus = (
@@ -820,6 +941,9 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         total_loss=total,
         policy_loss=policy_loss,
         value_loss=value_loss,
+        full_value_loss=full_value_loss,
+        opening_value_loss=opening_value_loss,
+        opening_sample_frequency=opening_sample_frequency,
         entropy_type=mean_entropies[0],
         entropy_move=mean_entropies[1],
         entropy_build=mean_entropies[2],
@@ -965,10 +1089,31 @@ def _aggregate_minibatch_diagnostics(
         / eligible_count,
         jnp.float32(0.0),
     )
+    opening_frequencies = losses.opening_sample_frequency.astype(jnp.float32)
+    full_frequencies = jnp.float32(1.0) - opening_frequencies
+
+    def phase_mean(value, frequencies):
+        total_frequency = jnp.sum(frequencies, axis=0, dtype=jnp.float32)
+        weighted = jnp.sum(
+            value * frequencies, axis=0, dtype=jnp.float32
+        )
+        return jnp.where(
+            total_frequency > 0.0,
+            weighted / jnp.maximum(total_frequency, jnp.float32(1.0e-12)),
+            jnp.float32(0.0),
+        )
+
     return PPODiagnostics(
         total_loss=mean(losses.total_loss),
         policy_loss=mean(losses.policy_loss),
         value_loss=mean(losses.value_loss),
+        full_value_loss=phase_mean(
+            losses.full_value_loss, full_frequencies
+        ),
+        opening_value_loss=phase_mean(
+            losses.opening_value_loss, opening_frequencies
+        ),
+        opening_sample_frequency=mean(opening_frequencies),
         entropy_type=mean(losses.entropy_type),
         entropy_move=mean(losses.entropy_move),
         entropy_build=mean(losses.entropy_build),
@@ -1021,10 +1166,11 @@ def make_ppo_update(config: PPOConfig):
         decay_gradient_steps = resolve_decay_gradient_steps(
             config, batch_size
         )
+        values, bootstrap_values = _select_rollout_value_streams(chunk.steps)
         gae = generalized_advantage_estimate(
             chunk.steps.rewards,
-            chunk.steps.values.full_value,
-            chunk.steps.bootstrap_values.full_value,
+            values,
+            bootstrap_values,
             chunk.steps.reset,
             gamma=config.gamma,
             gae_lambda=config.gae_lambda,

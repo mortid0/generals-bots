@@ -17,6 +17,11 @@ frozen Stage 5 collector shape is available with::
 Increase ``--num-minibatches`` if the resulting learner minibatch is too large
 for the target accelerator.  The report written to stdout is strict JSON;
 progress messages go to stderr.
+
+Pass ``--stage7-curriculum`` to benchmark the enabled initial Stage 7
+curriculum.  That path supplies the dynamic runtime as a fifth compiled
+collector argument, so XLA cannot specialize away opening assignment or PBRS
+work as it can for the four-argument Stage 6 compatibility surface.
 """
 from __future__ import annotations
 
@@ -42,7 +47,7 @@ import jax.random as jrandom  # noqa: E402
 
 # Import the training stack only after ``--platform`` has been applied.  Some
 # training modules construct JAX constants at import time.
-C = L = N = R = None
+C = CU = L = N = R = None
 
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_ROLLOUT_LENGTH = 8
@@ -53,11 +58,12 @@ DEFAULT_SEED = 20260803
 
 
 def load_training_stack() -> None:
-    global C, L, N, R
+    global C, CU, L, N, R
 
-    from training import collector, critic, learner, network
+    from training import collector, critic, curriculum, learner, network
 
     C = critic
+    CU = curriculum
     L = learner
     N = network
     R = collector
@@ -103,6 +109,14 @@ def parse_args(argv=None):
         "--compute-dtype",
         choices=("float32", "bfloat16"),
         default="bfloat16",
+    )
+    parser.add_argument(
+        "--stage7-curriculum",
+        action="store_true",
+        help=(
+            "enable the initial Stage 7 opening/PBRS runtime instead of the "
+            "Stage 6 disabled compatibility runtime"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -203,14 +217,25 @@ def _prepare(args):
     learner_state = L.init_learner_state(
         actor_params, critic_params, learner_key
     )
-    collector_state = R.initialize_from_pool(
-        pool, collector_key, num_envs=args.batch_size
-    )
     config = L.PPOConfig(
         num_epochs=args.num_epochs,
         num_minibatches=args.num_minibatches,
         rollout_length=args.rollout_length,
         compute_dtype=args.compute_dtype,
+    )
+    curriculum_config = (
+        CU.OpeningCurriculumConfig() if args.stage7_curriculum else None
+    )
+    runtime = CU.runtime_for_environment_steps(
+        curriculum_config, 0, config.gamma
+    )
+    collector_state = R.initialize_from_pool(
+        pool,
+        collector_key,
+        num_envs=args.batch_size,
+        curriculum_config=curriculum_config,
+        runtime=runtime,
+        full_horizon=env.truncation,
     )
     collect = R.make_rollout_chunk(
         env,
@@ -218,6 +243,7 @@ def _prepare(args):
         policy_apply=L.make_policy_apply(config),
         critic_apply=L.make_critic_apply(config),
         truncation_bootstrap_capacity=config.truncation_bootstrap_capacity,
+        curriculum_config=curriculum_config,
     )
     update = L.make_ppo_update(config)
     block_until_ready((pool, learner_state, collector_state))
@@ -229,6 +255,8 @@ def _prepare(args):
         "collector_state": collector_state,
         "collect": collect,
         "update": update,
+        "curriculum_config": curriculum_config,
+        "curriculum_runtime": runtime,
         "ppo_samples": ppo_samples,
         "setup_seconds": time.perf_counter() - setup_start,
     }
@@ -241,6 +269,8 @@ def _compile_and_warm(workload):
         workload["collector_state"],
         workload["pool"],
     )
+    if workload["curriculum_config"] is not None:
+        collector_arguments += (workload["curriculum_runtime"],)
     collector_executable, collector_compile_seconds = _compile_executable(
         workload["collect"], collector_arguments
     )
@@ -301,6 +331,11 @@ def run_benchmark(args) -> dict:
     train_loop_seconds = []
     samples = []
     every_diagnostic_finite = True
+    collector_runtime_arguments = (
+        (workload["curriculum_runtime"],)
+        if workload["curriculum_config"] is not None
+        else ()
+    )
 
     for sample_index in range(args.samples):
         loop_start = time.perf_counter()
@@ -310,6 +345,7 @@ def run_benchmark(args) -> dict:
             learner_state.critic_params,
             collector_state,
             workload["pool"],
+            *collector_runtime_arguments,
         )
         block_until_ready(chunk)
         collect_elapsed = time.perf_counter() - start
@@ -365,7 +401,11 @@ def run_benchmark(args) -> dict:
 
     runtime = _runtime_description()
     report = {
-        "benchmark": "stage6_production_collect_ppo_update",
+        "benchmark": (
+            "stage7_production_collect_ppo_update"
+            if args.stage7_curriculum
+            else "stage6_production_collect_ppo_update"
+        ),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "command": shlex.join(sys.argv),
         "runtime": runtime,
@@ -388,9 +428,25 @@ def run_benchmark(args) -> dict:
             "compute_dtype": args.compute_dtype,
             "competition_pool_size": args.batch_size,
             "competition_dimension_count": len(R.COMPETITION_DIMENSIONS),
+            "curriculum_mode": (
+                "stage7_initial" if args.stage7_curriculum else "disabled"
+            ),
+            "curriculum_runtime": {
+                name: float(np.asarray(jax.device_get(value)))
+                for name, value in zip(
+                    CU.CurriculumRuntime._fields,
+                    workload["curriculum_runtime"],
+                )
+            },
+            "curriculum_config": (
+                workload["curriculum_config"].to_dict()
+                if workload["curriculum_config"] is not None
+                else None
+            ),
             "ppo_config": workload["config"].to_dict(),
         },
         "versions": {
+            "curriculum": CU.CURRICULUM_VERSION,
             "collector_state": R.COLLECTOR_STATE_VERSION,
             "learner_state": L.LEARNER_STATE_VERSION,
             "optimizer_state": L.OPTIMIZER_STATE_VERSION,

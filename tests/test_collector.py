@@ -18,6 +18,7 @@ from generals.core.env import GeneralsEnv
 from training import collector as R
 from training import critic as C
 from training import critic_features as CF
+from training import curriculum as CU
 from training import features as F
 from training import memory as M
 from training import network as N
@@ -59,6 +60,29 @@ def _assert_trees_equal(actual, expected):
         np.testing.assert_array_equal(actual_leaf, expected_leaf)
 
 
+def _assert_curriculum_rollouts_equal(actual, expected):
+    """Require exact oracle parity except for two fused float32 reward leaves."""
+    np.testing.assert_allclose(
+        actual.steps.rewards,
+        expected.steps.rewards,
+        rtol=0,
+        atol=1e-7,
+    )
+    np.testing.assert_allclose(
+        actual.steps.shaping_rewards,
+        expected.steps.shaping_rewards,
+        rtol=0,
+        atol=1e-7,
+    )
+    exact_actual = actual._replace(
+        steps=actual.steps._replace(
+            rewards=expected.steps.rewards,
+            shaping_rewards=expected.steps.shaping_rewards,
+        )
+    )
+    _assert_trees_equal(exact_actual, expected)
+
+
 def _random_legal_policy(_params, inputs, key):
     """Use a keyed pass/move choice while always emitting canonical actions."""
     move_mask = inputs.move_mask8.reshape(-1)
@@ -72,6 +96,11 @@ def _random_legal_policy(_params, inputs, key):
     action = jnp.where(take_move, move, PASS)
     log_prob = jnp.where(take_move, -0.75, -0.25).astype(jnp.float32)
     return action, log_prob
+
+
+def _key_fingerprint_policy(_params, _inputs, key):
+    """Expose the received seat-action key without affecting the engine."""
+    return PASS, jrandom.uniform(key, dtype=jnp.float32)
 
 
 def _scripted_capture_policy(_params, inputs, _key):
@@ -328,6 +357,104 @@ def test_jitted_rollout_matches_reference_and_fixed_seed_reproduces():
                     steps.env_actions[timestep, lane, player],
                     expected_env_action,
                 )
+
+
+def test_stage7_episode_key_preserves_frozen_stage5_action_streams():
+    pool = _pool(_state(p0_army=6), _state(p0_army=7))
+    env = _new_env(2, truncation=20)
+    state = R.initialize_from_pool(
+        pool,
+        jrandom.PRNGKey(706),
+        num_envs=2,
+        symmetries=jnp.zeros((2,), dtype=jnp.int32),
+    )
+    chunk = R.make_rollout_chunk(
+        env,
+        1,
+        policy_apply=_key_fingerprint_policy,
+        critic_apply=_tagged_critic,
+    )(None, None, state, pool)
+
+    frozen_four_way = jax.vmap(lambda key: jrandom.split(key, 4))(
+        state.rng_keys
+    )
+    expected = jax.vmap(
+        lambda seat_keys: jax.vmap(
+            lambda key: jrandom.uniform(key, dtype=jnp.float32)
+        )(seat_keys)
+    )(frozen_four_way[:, 2:4])
+
+    np.testing.assert_array_equal(chunk.steps.behavior_log_probs[0], expected)
+
+
+def test_jitted_rollout_matches_reference_with_curriculum_enabled():
+    config = CU.OpeningCurriculumConfig(
+        opening_horizon_min=80,
+        opening_horizon_max=80,
+    )
+    runtime = CU.CurriculumRuntime(
+        opening_probability=jnp.float32(1.0),
+        pbrs_scale=jnp.float32(0.75),
+        gamma=jnp.float32(0.97),
+    )
+    pool = _pool(
+        _state(time=78, p0_army=12),
+        _state(time=79, p0_army=11),
+        _state(time=10, p0_army=10),
+        _state(time=79, p0_army=9),
+    )
+    env = _new_env(4, truncation=1200)
+    symmetries = jnp.asarray([2, 7], dtype=jnp.int32)
+    collector_key = jrandom.PRNGKey(707)
+    state_a = R.initialize_from_pool(
+        pool,
+        collector_key,
+        num_envs=2,
+        symmetries=symmetries,
+        curriculum_config=config,
+        runtime=runtime,
+        full_horizon=env.truncation,
+    )
+    state_b = R.initialize_from_pool(
+        pool,
+        collector_key,
+        num_envs=2,
+        symmetries=symmetries,
+        curriculum_config=config,
+        runtime=runtime,
+        full_horizon=env.truncation,
+    )
+
+    rollout = R.make_rollout_chunk(
+        env,
+        4,
+        policy_apply=_random_legal_policy,
+        critic_apply=_tagged_critic,
+        curriculum_config=config,
+    )
+    compiled = rollout(None, None, state_a, pool, runtime)
+    reference = R.collect_reference(
+        env,
+        4,
+        None,
+        None,
+        state_a,
+        pool,
+        policy_apply=_random_legal_policy,
+        critic_apply=_tagged_critic,
+        curriculum_config=config,
+        runtime=runtime,
+    )
+    reproduced = rollout(None, None, state_b, pool, runtime)
+    jax.block_until_ready(compiled)
+    jax.block_until_ready(reproduced)
+
+    _assert_curriculum_rollouts_equal(compiled, reference)
+    _assert_trees_equal(compiled, reproduced)
+    assert bool(jnp.all(compiled.steps.opening_episode))
+    assert bool(jnp.any(compiled.steps.truncated))
+    assert bool(jnp.any(~compiled.steps.truncated))
+    assert bool(jnp.any(compiled.steps.shaping_rewards != 0.0))
 
 
 def test_default_actor_log_prob_is_for_exact_stored_canonical_action():

@@ -294,6 +294,7 @@ class GeneralsEnv:
         state: GameState,
         actions: jnp.ndarray,
         pool: GameState,
+        truncation_override: jnp.ndarray | int | None = None,
     ) -> tuple[TimeStep, GameState]:
         """
         Execute one game step with auto-reset from pool.
@@ -307,6 +308,10 @@ class GeneralsEnv:
             actions: Array of shape (2, 5) with actions for both players.
                 Each action is [pass, row, col, direction, split].
             pool: Batched GameState of shape (pool_size, ...) for auto-reset.
+            truncation_override: Optional per-call episode horizon. ``None``
+                preserves the environment's configured truncation. Batched
+                collectors may vmap a different horizon for each lane without
+                changing any other competition rule.
 
         Returns:
             Tuple of (TimeStep, new_state). The TimeStep contains observations,
@@ -330,7 +335,12 @@ class GeneralsEnv:
 
         # Terminated / truncated flags
         terminated = info.is_done
-        truncated = (new_state.time >= self.truncation) & ~terminated
+        truncation = (
+            self.truncation
+            if truncation_override is None
+            else truncation_override
+        )
+        truncated = (new_state.time >= truncation) & ~terminated
         should_reset = terminated | truncated
 
         # Cheap auto-reset: index into pre-generated pool

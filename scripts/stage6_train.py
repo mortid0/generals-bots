@@ -41,7 +41,7 @@ import numpy as np  # noqa: E402
 
 # Load the training stack only after main has applied --platform.  Tests and
 # other scripts may call this idempotent helper before using the importable API.
-C = K = L = N = R = None
+C = CU = K = L = N = OM = R = None
 
 LOG_SCHEMA_VERSION = 1
 DEFAULT_SEED = 20260803
@@ -55,6 +55,9 @@ DEFAULT_DECAY_ENVIRONMENT_STEPS = 100_000_000
 DEFAULT_CHECKPOINT_INTERVAL = 10
 DEFAULT_LOG_INTERVAL = 1
 DEFAULT_CHECKPOINT = Path("artifacts/checkpoints/stage6_latest.checkpoint")
+DEFAULT_CURRICULUM_FACTORY = None
+PROGRAM_NAME = "stage6_train"
+REQUIRED_CURRICULUM_STAGE = None
 
 
 @dataclass(frozen=True)
@@ -483,16 +486,26 @@ class PreservedPathIdentities:
 
 def load_training_stack() -> None:
     """Import Stage 6 modules once, after any platform override is installed."""
-    global C, K, L, N, R
+    global C, CU, K, L, N, OM, R
 
     if L is not None:
         return
-    from training import checkpoint, collector, critic, learner, network
+    from training import (
+        checkpoint,
+        collector,
+        critic,
+        curriculum,
+        learner,
+        network,
+        opening_metrics,
+    )
 
     C = critic
+    CU = curriculum
     K = checkpoint
     L = learner
     N = network
+    OM = opening_metrics
     R = collector
 
 
@@ -708,16 +721,28 @@ def initialize_session(
     learner_state = L.init_learner_state(
         N.init_actor(actor_key), C.init_critic(critic_key), learner_key
     )
-    collector_state = R.initialize_from_pool(
-        pool, collector_key, num_envs=batch_size
-    )
     if curriculum_state is None:
-        curriculum_state = {
-            "version": 1,
-            "stage": 6,
-            "phase": 0,
-            "enabled": False,
-        }
+        if DEFAULT_CURRICULUM_FACTORY is None:
+            curriculum_state = {
+                "version": 1,
+                "stage": 6,
+                "phase": 0,
+                "enabled": False,
+            }
+        else:
+            curriculum_state = DEFAULT_CURRICULUM_FACTORY()
+    curriculum_config = CU.config_from_curriculum_state(curriculum_state)
+    runtime = CU.runtime_for_environment_steps(
+        curriculum_config, 0, config.gamma
+    )
+    collector_state = R.initialize_from_pool(
+        pool,
+        collector_key,
+        num_envs=batch_size,
+        curriculum_config=curriculum_config,
+        runtime=runtime,
+        full_horizon=env.truncation,
+    )
     if opponent_archive_metadata is None:
         opponent_archive_metadata = []
     session = K.CheckpointBundle(
@@ -766,6 +791,9 @@ def build_executables(session) -> TrainExecutables:
         batch_size=_batch_size(session),
         config=session.config,
     )
+    curriculum_config = CU.config_from_curriculum_state(
+        session.curriculum_state
+    )
     collect = R.make_rollout_chunk(
         session.env,
         session.config.rollout_length,
@@ -774,6 +802,7 @@ def build_executables(session) -> TrainExecutables:
         truncation_bootstrap_capacity=(
             session.config.truncation_bootstrap_capacity
         ),
+        curriculum_config=curriculum_config,
     )
     return TrainExecutables(
         collect=collect,
@@ -796,43 +825,36 @@ def _diagnostics_record(diagnostics) -> dict[str, float]:
     return result
 
 
-def _rollout_record(chunk) -> dict[str, Any]:
-    resets, terminated, truncated, rewards, lengths = jax.device_get(
-        (
-            chunk.steps.reset,
-            chunk.steps.terminated,
-            chunk.steps.truncated,
-            chunk.steps.rewards,
-            chunk.steps.completed_lengths,
-        )
+def _rollout_record(
+    chunk, *, include_opening_diagnostics: bool = False
+) -> dict[str, Any]:
+    """Materialize the canonical host-side rollout summary once."""
+    return OM.summarize_rollout(
+        chunk,
+        include_opening_diagnostics=include_opening_diagnostics,
     )
-    resets = np.asarray(resets, dtype=bool)
-    terminated = np.asarray(terminated, dtype=bool)
-    truncated = np.asarray(truncated, dtype=bool)
-    rewards = np.asarray(rewards, dtype=np.float64)
-    lengths = np.asarray(lengths, dtype=np.int64)
-    completed = int(np.count_nonzero(resets))
-    return {
-        "episode_completions": completed,
-        "terminations": int(np.count_nonzero(terminated)),
-        "truncations": int(np.count_nonzero(truncated)),
-        "reward_sum_by_seat": [
-            float(value) for value in np.sum(rewards, axis=(0, 1))
-        ],
-        "mean_completed_episode_length": (
-            float(np.sum(lengths) / completed) if completed else 0.0
-        ),
-    }
 
 
 def run_update(
     session,
     executables: TrainExecutables | None = None,
+    *,
+    materialize_metrics: bool = True,
 ) -> UpdateResult:
     """Collect one rollout and complete one PPO update at an exact boundary."""
+    if type(materialize_metrics) is not bool:
+        raise TypeError("materialize_metrics must be a bool")
     if executables is None:
         executables = build_executables(session)
     environment_steps = _batch_size(session) * session.config.rollout_length
+    curriculum_config = CU.config_from_curriculum_state(
+        session.curriculum_state
+    )
+    runtime = CU.runtime_for_environment_steps(
+        curriculum_config,
+        _environment_steps(session),
+        session.config.gamma,
+    )
     total_start = time.perf_counter()
     collect_start = time.perf_counter()
     chunk = executables.collect(
@@ -840,6 +862,7 @@ def run_update(
         session.learner_state.critic_params,
         session.collector_state,
         session.pool,
+        runtime,
     )
     jax.block_until_ready(chunk)
     collector_seconds = time.perf_counter() - collect_start
@@ -851,8 +874,9 @@ def run_update(
     jax.block_until_ready((learner_state, diagnostics))
     learner_seconds = time.perf_counter() - learner_start
     total_seconds = time.perf_counter() - total_start
+    # This scalar-only host check is the per-update numerical tripwire. Only
+    # the much larger rollout summary is deferred to a logging boundary.
     diagnostic_values = _diagnostics_record(diagnostics)
-    rollout_values = _rollout_record(chunk)
     next_session = dataclasses.replace(
         session,
         learner_state=learner_state,
@@ -864,9 +888,17 @@ def run_update(
         "learner_seconds": learner_seconds,
         "total_seconds": total_seconds,
         "environment_steps_per_second": environment_steps / total_seconds,
-        "rollout": rollout_values,
-        "diagnostics": diagnostic_values,
+        "curriculum": {
+            "opening_probability": float(runtime.opening_probability),
+            "pbrs_scale": float(runtime.pbrs_scale),
+            "gamma": float(runtime.gamma),
+        },
     }
+    if materialize_metrics:
+        metrics["rollout"] = _rollout_record(
+            chunk, include_opening_diagnostics=curriculum_config is not None
+        )
+        metrics["diagnostics"] = diagnostic_values
     return UpdateResult(
         session=next_session,
         chunk=chunk,
@@ -958,6 +990,31 @@ def _stop_reason(
     return None
 
 
+def _should_materialize_next_update(
+    session,
+    *,
+    log_interval: int,
+    target_updates: int | None,
+    target_environment_steps: int | None,
+) -> bool:
+    """Return whether the next boundary will be logged or stop the run."""
+    next_update = _update_step(session) + 1
+    next_environment_steps = _environment_steps(session) + (
+        _batch_size(session) * session.config.rollout_length
+    )
+    return (
+        next_update % log_interval == 0
+        or (
+            target_updates is not None
+            and next_update >= target_updates
+        )
+        or (
+            target_environment_steps is not None
+            and next_environment_steps >= target_environment_steps
+        )
+    )
+
+
 def _checkpoint_event(
     path: Path,
     session,
@@ -1039,6 +1096,7 @@ def run_training(
             "target_updates": target_updates,
             "target_environment_steps": target_environment_steps,
             "ppo_config": session.config.to_dict(),
+            "curriculum_state": session.curriculum_state,
             "resolved_decay_gradient_steps": (
                 L.resolve_decay_gradient_steps(
                     session.config, _batch_size(session)
@@ -1058,7 +1116,17 @@ def run_training(
     )
     try:
         while reason is None:
-            result = run_update(session, executables)
+            materialize_metrics = _should_materialize_next_update(
+                session,
+                log_interval=log_interval,
+                target_updates=target_updates,
+                target_environment_steps=target_environment_steps,
+            )
+            result = run_update(
+                session,
+                executables,
+                materialize_metrics=materialize_metrics,
+            )
             session = result.session
             updates_executed += 1
             update_step = _update_step(session)
@@ -1378,6 +1446,20 @@ def _run_locked(args, *, locks: CheckpointRunLocks | None = None) -> None:
 
 def _run_with_preserved(args, *, locks, preserved) -> None:
     session, mode = _prepare_session(args)
+    if REQUIRED_CURRICULUM_STAGE is not None:
+        curriculum_config = CU.config_from_curriculum_state(
+            session.curriculum_state
+        )
+        if (
+            curriculum_config is None
+            or session.curriculum_state.get("stage")
+            != REQUIRED_CURRICULUM_STAGE
+        ):
+            raise ValueError(
+                f"{PROGRAM_NAME} requires an enabled Stage "
+                f"{REQUIRED_CURRICULUM_STAGE} curriculum checkpoint; "
+                "start a new run or provide an explicitly upgraded checkpoint"
+            )
     _validate_training_targets(
         session,
         target_updates=args.target_updates,
@@ -1481,7 +1563,7 @@ def main(argv=None) -> int:
         TypeError,
         ValueError,
     ) as error:
-        print(f"stage6_train: {error}", file=sys.stderr)
+        print(f"{PROGRAM_NAME}: {error}", file=sys.stderr)
         return 2
     return 0
 
