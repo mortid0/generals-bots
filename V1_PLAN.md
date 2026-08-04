@@ -27,7 +27,7 @@ exported.
 | 2 | Features, actions, legality, D4 | 1 | complete; recorded 2026-08-03 |
 | 3 | Dense CNN actor | 2 | complete; recorded 2026-08-03 |
 | 4 | Asymmetric critic | 2 | complete; recorded 2026-08-03 |
-| 5 | Batched rollout collector | 1–4 | not started |
+| 5 | Batched rollout collector | 1–4 | complete; recorded 2026-08-03 |
 | 6 | PPO learner/checkpoints | 5 | not started |
 | 7 | Opening curriculum/PBRS | 6 | not started |
 | 8 | Build-opportunity curriculum | 6 | not started |
@@ -440,7 +440,8 @@ masked when no legal move exists. Pass remains legal.
 
 - Transform planes, active mask, memory, coordinates, and direction codes
   together.
-- Keep one transform fixed for a rollout sequence.
+- Keep one transform fixed within an episode and resample it only at reset;
+  chunk and checkpoint boundaries preserve the current episode's transform.
 - Support inverse transformation of conditional move/build log-probabilities.
 - Keep type probabilities separate from conditional spatial probabilities.
 
@@ -686,13 +687,20 @@ reset, truncation, and D4 behavior.
   coordinate path must retain and check validity before `encode_action`, whose
   invalid-input sentinel is a legal pass rather than a loud failure.
 - Pre-generated competition map pools covering all 16 H/W combinations.
-- Per-environment D4 transform held constant for the complete sequence.
+- Per-environment D4 transform held constant within an episode and resampled
+  at auto-reset from the collector's fixed four-way RNG schedule.
 - Correct handling of `TimeStep.last_state` for truncation bootstrap before
   auto-reset.
+- Sparse truncation bootstrap critic batches with a bounded static capacity
+  and a correctness-preserving full-batch overflow fallback.
 - Correct memory associated with the pre-reset last state; reset observations
   must initialize new memory rather than age old memory.
 - Rollout state snapshots capable of resuming genuine build/deathtouch/hard
   continuations.
+- Portable, atomic cross-process snapshot persistence and host-boundary
+  full-context lane selection/injection for future continuation reservoirs.
+- Explicit shared-actor and per-seat-actor parameter routing, with opponent
+  weights grouped outside the collector rather than replicated per lane.
 
 ### Correctness tests
 
@@ -701,7 +709,13 @@ reset, truncation, and D4 behavior.
 - Mixed terminated/truncated/ongoing batches reset only the correct elements.
 - True termination bootstraps zero.
 - Configured truncation uses the intended `last_state` value path.
+- Sparse and overflow truncation paths match the independent reference.
 - No stale actor memory crosses an episode boundary.
+- A real competition-preset pool runs through the collector on CPU.
+- The public actor and critic run together for at least two environments and
+  two scan steps on CPU.
+- Collector, pool, environment-signature, actor-routing, persistence, and lane
+  injection validation surfaces reject malformed inputs.
 - No host callback or per-step synchronization appears in the hot scan.
 
 ### Performance sweep
@@ -747,12 +761,90 @@ Benchmark environment counts 512 through 8192 and rollout lengths 32, 64, and
 - average episode length;
 - first compile time separately.
 
+Repeat the shape sweep from a deterministic deliberately desynchronized carry.
+Report the fraction of steps containing any truncation, mean truncations per
+step, and full-batch fallback fraction so a synchronized opening cannot hide
+the real cost of truncation bootstrap.
+
 ### Exit gate
 
 - The collector is bit-reproducible for a fixed seed.
 - Correctness matches the reference loop.
 - A batch/sequence configuration is selected from measured 3090 throughput,
-  not guesswork.
+  including deliberately desynchronized truncation pressure, not guesswork.
+
+### Completion record — 2026-08-03
+
+The complete contract and evidence are recorded in `docs/stage5.md`. Stage 5
+adds `training.collector` version 2: one jitted `vmap`-over-games,
+`lax.scan`-over-time self-play chunk carrying the physical state, both wire
+frames and observed memories, per-game RNG, per-episode D4 assignment, and
+episode metadata entirely on device. Its time-major history stores the exact
+canonical policy action, separate inverse-D4 engine action, exact joint
+behavior log-probability, rewards, both critic heads, bootstrap values, and
+separate termination/truncation/reset flags. The per-turn RNG split is fixed as
+next carry, reset-symmetry candidate, and two seat action keys. D4 stays fixed
+within an episode and is resampled only after reset.
+
+The auto-reset boundary is pinned. True terminations bootstrap zero. A
+truncation separately observes `TimeStep.last_state`, updates the old episode's
+memories, and evaluates the critic there, while the next carry independently
+initializes memory from the reset frame. Ordinary transitions use shifted
+current values and one final-tail evaluation. Between one and 32 truncations
+are compacted into a static 32-lane critic batch; counts above capacity use a
+correctness-preserving full-batch fallback. Both paths match the independent
+reference exactly. The dead per-lane fresh-memory conditional is gone; one
+vectorized fresh candidate plus `reset_or_update` preserves exact reset and
+ongoing semantics.
+
+Dynamic spatial D4 now uses precomputed output-to-input gathers rather than
+`vmap(lax.switch)`, and dynamic actions gather transformed coordinates and
+directions directly. A representative batched four-plane jaxpr changed from
+12 `rev`, four `transpose`, and nine `select_n` operations to zero of each
+and two gathers. Static/dynamic transform and inverse tests remain exact.
+Actor routing is explicit: `shared` applies one tree to both seats and
+`per_seat` consumes a leading two-seat parameter axis, giving Stage 10 a
+homogeneous opponent-group hook without per-lane weight replication.
+
+Snapshot version 2 preserves the complete continuation without re-observing
+or aging the saved frame and binds it to the exact reset-pool SHA-256 plus
+environment/rules signature. Portable format version 1 adds checksummed named
+raw leaves and a versioned JSON manifest without pickle; `save_snapshot`
+writes by fsync plus atomic replace, and `load_snapshot` works across real
+process boundaries before fail-closed `resume`. Host-boundary
+`select_collector_lanes`, `snapshot_lanes`, `replace_collector_lanes`, and
+`inject_snapshot_lanes` preserve full physical, observation, memory, RNG, D4,
+and episode context for the Stage 8/9 reservoirs.
+
+The CPU gates now create a real size-32 competition pool covering every ordered
+18..21 dimension pair twice and execute the collector on it. Another gate runs
+the public actor and critic together for two environments and two scan steps,
+checks finiteness and legality, and independently re-scores a stored action.
+Negative tests cover collector-state shapes/types/dtypes/D4 range, pool shape
+and size, environment-signature normalization, collector/environment pool
+mismatch, persistence corruption and versions, actor routing, and lane
+injection. The jitted scan still matches the independent Python oracle and
+contains no host callback.
+
+The current synchronized and deliberately desynchronized RTX 3090 sweeps
+covered every batch 512, 1,024, 2,048, 4,096, and 8,192 at lengths 32, 64,
+and 128. The same 4,096x128, 8,192x64, and 8,192x128 cells OOMed at logical
+history sizes 14.543, 14.543, and 29.086 GiB. The selected configuration
+remains 1,024x64. Its synchronized three-sample median is 13,453.832 steps/s.
+A deterministic horizon-400 carry with 20% truncation exposure produced
+50% any-truncation steps, 0.640625 mean truncations per step, no full fallback,
+and a three-sample median 13,376.641 steps/s at a 2.699-GiB peak, only 0.57%
+below synchronized. The prior 13,582 figure came from the synchronized
+pre-follow-up collector and is retained only as historical baseline evidence.
+
+Current component rates are 4,920,170 raw environment steps/s, 435,215 for
+wire/memory plus the frozen three 42-round distance fields, 385,831 for all
+actor features, 22,241 for the actor-policy path, 34,415 for the critic path,
+24,158 for isolated two-seat actor forward, and 35,446 for isolated two-seat
+critic forward. Verification passed `make test-stage5` (156 tests in 143.33s),
+`make test-focused` (252 tests in 174.73s), and `make test` (340 tests in
+211.02s); `git diff --check` was clean. All Stage 5 exit gates pass. No earlier
+wire, memory, actor, action, or critic ABI changed.
 
 ---
 
@@ -774,8 +866,13 @@ trajectories.
 - Gradient clipping, learning-rate schedule, mixed-precision policy, and
   float32 reductions/losses.
 - Checkpoints containing actor, critic, optimizer, RNG, curriculum state,
-  opponent archive metadata, channel version, and model version.
-- Resume tests proving the next update is identical after save/load.
+  opponent archive metadata, channel version, model version, and the portable
+  collector snapshot. Store or deterministically reconstruct the exact reset
+  pool to which that snapshot is SHA-256-bound.
+- Use `training.collector_persistence.save_snapshot`/`load_snapshot` at the
+  checkpoint boundary, then fail-closed `resume` against the pool and rules.
+- Resume tests proving the next update is identical after save/load in a fresh
+  process.
 
 ### Initial build exploration
 
@@ -859,7 +956,10 @@ and where castles are valuable without rewarding castle spam.
 ### Deliverables
 
 - A continuation reservoir containing genuine rollout states with at least one
-  legal build, including both actors' memories and rollout context.
+  legal build, including both actors' memories and rollout context. Extract
+  qualifying lanes between chunks with `snapshot_lanes`, persist them with
+  `save_snapshot`, and mix them back with `inject_snapshot_lanes`; do not
+  reconstruct partial contexts leaf by leaf.
 - Optional temporary funneling policies used only to seed the first reservoir.
 - A training mixture that initially devotes roughly 10–20% of batches to build
   opportunities and decays as natural eligibility rises.
@@ -879,6 +979,9 @@ coverage.
 ### Tests
 
 - Every continuation is reachable from a real competition trajectory.
+- Lane selection and injection preserve exact physical state, both
+  observations/memories, RNG, per-episode D4, and episode metadata while
+  leaving untargeted lanes unchanged.
 - Snapshot memory resumes without double-observation or fog-age drift.
 - Build actions exactly match engine pricing and pre-move resolution.
 - The floor does not apply when build is unavailable.
@@ -911,7 +1014,8 @@ immediate tactical cases at deployment.
 - Immediate `army >= 2` touch-source planes.
 - Geodesic threat/control fields around both generals.
 - A continuation reservoir concentrated around turns 750–850, sourced from
-  genuine trajectories and mixed with ordinary full games.
+  genuine trajectories and mixed with ordinary full games through the same
+  host-boundary `snapshot_lanes`/`inject_snapshot_lanes` contract as Stage 8.
 - Metrics split into pre-800, transition, and post-800 regimes.
 
 ### Exact tactical layer
@@ -968,14 +1072,20 @@ mirror opponent.
 - Approximately 10% scripted/reference opponents.
 
 Opponent mixture is independent of the episode-source mixture. For efficient
-JAX execution, group environments by opponent weights rather than requiring a
-different parameter set for every environment.
+JAX execution, group environments by opponent weights and seat assignment
+rather than requiring a different parameter set for every environment.
+Latest-self groups use `actor_params_mode="shared"`; historical-network
+groups stack learner/opponent trees on the leading seat axis and use
+`actor_params_mode="per_seat"`. Seat-swapped groups reverse that axis.
+Scripted/reference policies remain separate homogeneous groups or policy
+adapters.
 
 ### Deliverables
 
 - An archive of at least 8–16 champion/exploiter checkpoints.
 - A matchup matrix with win/loss/draw and both seats.
-- Hard-seed and failure-continuation reservoirs.
+- Hard-seed and failure-continuation reservoirs using the Stage 5 full-context
+  lane snapshot/injection APIs.
 - Candidate promotion gates against latest self, archive, scripts, and a frozen
   held-out seed set.
 - Optional frozen-champion best-response exploiter runs after the stable v1
