@@ -1,7 +1,7 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
-.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5
-.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update
-.PHONY: bench-stage3 bench-stage4 bench-stage5
+.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5 test-stage6
+.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update stage6-smoke
+.PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6
 
 UV ?= uv
 UV_VERSION ?= 0.9.18
@@ -64,6 +64,13 @@ test-stage5:
 		tests/test_collector_stage5_acceptance.py \
 		tests/test_stage5_benchmark.py
 
+test-stage6:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_learner.py \
+		tests/test_checkpoint.py \
+		tests/test_stage6_train.py \
+		tests/test_stage6_acceptance.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
@@ -75,6 +82,9 @@ stage3-golden:
 
 stage3-golden-update:
 	$(CPU_PYTHON) scripts/stage3_golden.py
+
+stage6-smoke:
+	$(CPU_PYTHON) scripts/stage6_smoke.py
 
 test-focused:
 	$(CPU_PYTHON) -m pytest -q \
@@ -91,7 +101,11 @@ test-focused:
 		tests/test_collector_future_contracts.py \
 		tests/test_collector_persistence.py \
 		tests/test_collector_stage5_acceptance.py \
-		tests/test_stage5_benchmark.py
+		tests/test_stage5_benchmark.py \
+		tests/test_learner.py \
+		tests/test_checkpoint.py \
+		tests/test_stage6_train.py \
+		tests/test_stage6_acceptance.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py
@@ -106,6 +120,9 @@ bench-stage4:
 
 bench-stage5:
 	$(TRAIN_PYTHON) scripts/stage5_benchmark.py --components
+
+bench-stage6:
+	$(TRAIN_PYTHON) scripts/stage6_benchmark.py
 
 # Local match between two reference bots under the competition ruleset
 match:

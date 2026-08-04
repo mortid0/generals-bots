@@ -28,7 +28,7 @@ exported.
 | 3 | Dense CNN actor | 2 | complete; recorded 2026-08-03 |
 | 4 | Asymmetric critic | 2 | complete; recorded 2026-08-03 |
 | 5 | Batched rollout collector | 1–4 | complete; recorded 2026-08-03 |
-| 6 | PPO learner/checkpoints | 5 | not started |
+| 6 | PPO learner/checkpoints | 5 | complete; recorded 2026-08-03 |
 | 7 | Opening curriculum/PBRS | 6 | not started |
 | 8 | Build-opportunity curriculum | 6 | not started |
 | 9 | Deathtouch curriculum/tactics | 6 | not started |
@@ -857,22 +857,38 @@ trajectories.
 
 ### Deliverables
 
-- Correct GAE over terminated, truncated, and continuation boundaries.
-- Per-training-batch advantage normalization.
+- Correct GAE over terminated, truncated, and continuation boundaries, with a
+  long-horizon default `gamma = 0.999`.
+- Normalize advantages exactly once over the full `T x B x 2` collected
+  training batch, before shuffling; reuse those values for every epoch.
 - PPO clipped policy objective using exact hierarchical behavior log-probs.
 - Centralized critic loss and optional clipped value loss.
 - Separate entropy coefficients for type, move site, and build site.
 - Build probability-floor penalty applied only when a build is legal.
-- Gradient clipping, learning-rate schedule, mixed-precision policy, and
+- Independent actor and critic gradient clips, a warmup/cosine schedule derived
+  from an intended environment-step budget, mixed-precision policy, and
   float32 reductions/losses.
-- Checkpoints containing actor, critic, optimizer, RNG, curriculum state,
-  opponent archive metadata, channel version, model version, and the portable
-  collector snapshot. Store or deterministically reconstruct the exact reset
-  pool to which that snapshot is SHA-256-bound.
+- Diagnostics for mean and maximum minibatch KL, weighted
+  `P(build) | eligible`, eligible/selected build frequencies, and separate
+  mean/max actor and critic pre-clip norms plus clipped norms.
+- A bounded `collect -> update -> checkpoint -> resume` driver with mandatory
+  absolute update/environment targets, production defaults, durable JSONL
+  events, exact counters, update-boundary checkpoints, canonical adjacent
+  sidecars plus data-inode leases for source/output/log roles, prelocked atomic
+  replacements, pre/post-replace inode-alias defense, and exact-boundary retry
+  on final-save interruption.
+- Checkpoints containing actor, critic, optimizer, RNG, immutable initial-seed
+  run provenance, curriculum state, opponent archive metadata, channel/model
+  versions, the exact reset pool, and the portable collector snapshot to which
+  that pool is SHA-256-bound.
+- Saving and loading reject non-finite actor/critic/Adam leaves, negative Adam
+  second moments, and negative optimizer/update counters.
 - Use `training.collector_persistence.save_snapshot`/`load_snapshot` at the
   checkpoint boundary, then fail-closed `resume` against the pool and rules.
-- Resume tests proving the next update is identical after save/load in a fresh
-  process.
+- Checkpoint serialization/load is exact. CPU continuation tests are bit-exact;
+  separately compiled accelerator continuation permits only learner floating
+  leaves at `rtol=1e-5, atol=1e-10` while chunks, diagnostics, counters, and
+  collector state remain exact.
 
 ### Initial build exploration
 
@@ -883,7 +899,8 @@ trajectories.
 L_floor = lambda * eligible * max(0, log(p_min) - log(P(build)))^2
 ```
 
-- Track eligible-state frequency separately from selected-build frequency.
+- Track eligible-state frequency, weighted `P(build) | eligible`, and
+  selected-build frequency separately.
 
 ### Architecture-scaling guardrail
 
@@ -896,10 +913,71 @@ parameter shapes or forward operations bump `WEIGHT_ABI_VERSION`.
 
 ### Exit gate
 
-- A short deterministic training run improves against its initialization.
-- Resume is deterministic within documented numeric tolerance.
-- PPO diagnostics show finite KL, entropy, clip fraction, value loss, and
-  gradients.
+- A short deterministic training run improves against its initialization on a
+  fixed reference rollout retained from the first update; this is an
+  optimization check, not a gameplay or held-out-generalization claim.
+- A bounded deterministic run exercises all 16 ordered competition dimensions,
+  completes multiple outer and optimizer updates, and improves fixed objective,
+  critic half-MSE, and policy alignment on every fresh on-policy batch.
+- Checkpoint serialization/load preserves every stored leaf exactly. CPU
+  continuation is bit-exact; an independently compiled accelerator resume may
+  differ only in learner floating leaves within `rtol=1e-5, atol=1e-10`.
+  Chunks, diagnostics, counters, and collector continuation remain exact.
+- PPO diagnostics show finite mean/max KL, entropy, clip fraction, value loss,
+  conditional build probability, and separate actor/critic gradient means and
+  maxima.
+- Checkpoint save/load rejects invalid learner numeric state before it can
+  become a continuation.
+- The production driver refuses an unbounded invocation, checkpoints only at
+  complete update boundaries, protects source/output/log identities with
+  canonical sidecars and data-inode leases, locks and adopts each new checkpoint
+  inode across atomic replacement, and retries the exact boundary if final save
+  is interrupted.
+
+### Completion record — 2026-08-03
+
+The complete contract and evidence are recorded in
+[docs/stage6.md](docs/stage6.md). Stage 6 adds boundary-aware GAE with
+`gamma = 0.999`, exact once-per-full-`T x B x 2` advantage normalization, and
+a lazy-input PPO learner that rescores the collector's canonical D4 action.
+BF16 compute retains float32 masters/reductions/losses; actor and critic clips
+are independent; and the cosine horizon derives from the intended environment
+budget (390,625 optimizer steps for 100 million production transitions).
+
+The bounded JSONL training driver owns the complete collect-update-checkpoint
+loop, preserves immutable initial-seed lineage in every checkpoint, and
+separates outer-update, optimizer-step, and exact logical environment-step
+counters. Source, output, and log roles use canonical adjacent sidecars plus
+data-inode leases, so differently named hardlinks conflict. Each fully fsynced
+checkpoint inode is locked before atomic replacement and adopted before the
+old lease is released. Pre-replace source/output and committed output identities
+are protected before any log write. A `KeyboardInterrupt` during or just after
+final replacement retains the published lease and retries the same exact
+boundary. The strengthened default smoke covers all 16
+ordered 18..21 dimensions and reaches 3 outer updates, 6 optimizer steps, and
+192 environment steps. Its per-update objective decreases are
+`4.484e-5 / 4.736e-5 / 5.149e-5`; value half-MSE decreases are
+`2.274e-6 / 2.784e-6 / 1.817e-6`; and policy alignments are
+`4.323e-5 / 4.469e-5 / 4.934e-5`. On the fixed first-rollout reference, the
+objective falls from `-0.0010397331789135933` at initialization to
+`-0.0011178955901414156` after update three. The 7,037,849-byte checkpoint
+reload and parallel replay are exact.
+
+Atomic checkpoints validate immutable run provenance, the exact reset pool,
+portable collector snapshot, every behavioral ABI, and rule binding. Save and
+load also reject non-finite model/Adam state, negative Adam second moments, and
+negative optimizer/update counters. Serialization/load and CPU continuation are
+exact. Only learner floating leaves after a separately compiled accelerator
+update receive the bounded `rtol=1e-5, atol=1e-10` allowance; chunks,
+diagnostics, counters, and collector state stay exact. The final RTX 3090
+measurements reach 4,333.091 full-loop environment steps/s at
+0.274 GiB peak for the representative 64x8 run and 2,030.233 steps/s at
+6.102 GiB peak for the one-sample production 1,024x64 run; all diagnostics are
+finite. The Stage 3 actor golden is unchanged; no prior ABI, parameter shape,
+forward architecture, or deployment contract changed. Final verification passes
+148 Stage 6 tests, 81 CUDA learner/driver tests, 400 focused tests, and 488 full
+tests; the standalone multi-update smoke and `git diff --check` also pass.
+Stage 6 is complete and the Stage 7 handoff is unblocked.
 
 ---
 
