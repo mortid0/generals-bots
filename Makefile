@@ -1,6 +1,9 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
-.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5 test-stage6 test-stage7 test-stage8 test-stage9
-.PHONY: stage1-golden stage1-golden-update stage3-golden stage3-golden-update stage6-smoke stage7-smoke stage8-smoke stage9-smoke
+.PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5
+.PHONY: test-stage6 test-stage7 test-stage8 test-stage9 test-stage10
+.PHONY: stage1-golden stage1-golden-update stage3-golden
+.PHONY: stage3-golden-update stage6-smoke stage7-smoke stage8-smoke
+.PHONY: stage9-smoke stage10-smoke
 .PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6 bench-stage7 bench-stage8
 
 UV ?= uv
@@ -122,6 +125,20 @@ test-stage9:
 		tests/test_stage9_evaluate.py \
 		tests/test_stage9_smoke.py
 
+test-stage10:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_stage10_learner.py \
+		tests/test_population_collector.py \
+		tests/test_opponent_population.py \
+		tests/test_hard_state_reservoir.py \
+		tests/test_stage10_promotion.py \
+		tests/test_stage10_checkpoint.py \
+		tests/test_stage10_training.py \
+		tests/test_stage10_evaluate.py \
+		tests/test_stage10_smoke.py \
+		tests/test_stage10_train.py \
+		tests/test_stage10_archive.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
@@ -145,6 +162,9 @@ stage8-smoke:
 
 stage9-smoke:
 	$(CPU_PYTHON) scripts/stage9_smoke.py
+
+stage10-smoke:
+	$(CPU_PYTHON) scripts/stage10_smoke.py
 
 test-focused:
 	$(CPU_PYTHON) -m pytest -q \
@@ -186,7 +206,18 @@ test-focused:
 		tests/test_stage9_tactical.py \
 		tests/test_stage9_train.py \
 		tests/test_stage9_evaluate.py \
-		tests/test_stage9_smoke.py
+		tests/test_stage9_smoke.py \
+		tests/test_stage10_learner.py \
+		tests/test_population_collector.py \
+		tests/test_opponent_population.py \
+		tests/test_hard_state_reservoir.py \
+		tests/test_stage10_promotion.py \
+		tests/test_stage10_checkpoint.py \
+		tests/test_stage10_training.py \
+		tests/test_stage10_evaluate.py \
+		tests/test_stage10_smoke.py \
+		tests/test_stage10_train.py \
+		tests/test_stage10_archive.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py

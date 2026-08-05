@@ -32,7 +32,7 @@ exported.
 | 7 | Opening curriculum/PBRS | 6 | in progress; implementation/CPU gates pass, gameplay gates pending |
 | 8 | Build-opportunity curriculum | 6 | in progress; implementation/performance gates pass, gameplay gates pending |
 | 9 | Deathtouch curriculum/tactics | 6 | in progress; implementation gates pass, gameplay gate pending |
-| 10 | Opponent population/promotion | 6–9 | not started |
+| 10 | Opponent population/promotion | 6–9 | in progress; implementation/CPU gates pass, archive/gameplay gate pending |
 | 11 | Export and C++ target | 1–3, 9 | not started |
 | 12 | Held-out evaluation/submission | 10–11 | not started |
 
@@ -1332,6 +1332,93 @@ adapters.
 - No material regression against any protected baseline without an explicit
   decision.
 - Promotion reports confidence intervals and seat-specific performance.
+
+### Implementation record (2026-08-05)
+
+Stage 10 now has a versioned, executable implementation while remaining open
+at its real-gameplay exit gate. `training.opponent_population` supplies the
+immutable 1–16-entry archive, exact actor/checkpoint provenance, Hamilton
+allocation, PFSP, balanced seat assignment, and homogeneous group plan. The
+plan stays fixed for exact continuation between explicit checkpointed PFSP
+boundaries. Completed non-opening historical games accumulate as pending
+W/L/D inside every run; at the absolute configured interval those counts merge
+into the matchup matrix and deterministically re-plan the historical lanes.
+The boundary forces an atomic checkpoint and executable refresh, and resumes
+retain both the pending counts and schedule exactly.
+
+`training.population_collector` executes shared latest-self, per-seat archived,
+and wire-only scripted groups and reassembles exact global lane order. Its
+validation now checks actor tree structure, leaf shape, and dtype at the actual
+inputs rather than relying on a tautological post-stack dimension test. Update
+telemetry isolates grouped collection time and records invocation and lane-size
+signatures, so the first real GPU run can determine whether versioned padded
+groups are warranted without weakening exact-continuation semantics first.
+Script policy version 2 makes the Stage 10 `expander` action-equivalent to the
+Stage 7/competition row-major implementation, including rounded integer-army
+decode and exact tie/fallback order. The production default replaces random
+with the repository's wire-only BFS Hunter and city-banking Harvester, while
+random/pass remain diagnostic routes.
+
+The original Stage 6–9 PPO format and two-argument update entrypoint remain
+unchanged. A separately versioned Stage 10 entrypoint masks every actor-side
+loss, normalization, regularizer, and diagnostic while retaining both seats
+for centralized-critic learning. `training.hard_state_reservoir` adds exact,
+provenance-bearing Algorithm R hard-seed and failure-continuation streams with
+protected source mixing and explicit assignment-rebinding counters. Each update
+now validates/resumes those streams once, reuses the prepared state for mixing
+and mining, materializes only accepted Algorithm-R replacements, and reduces
+rollout-start equality on device before a compact host transfer.
+
+`training.stage10_checkpoint` wraps the unchanged format-3 base checkpoint in
+an atomic version-2 exact-resume envelope binding the runtime schema, archive,
+fixed plan, scripts, committed and pending statistics, re-plan schedule,
+hard-state configuration, counters, provenance, and optional snapshots.
+External actors remain immutable dependencies and are fully revalidated at
+trust boundaries. `training.stage10_training` requires an exact Stage 9 base,
+fingerprints the complete runtime session, and rejects cross-session executable
+reuse.
+
+The lineage can grow its archive without reinitializing. An explicit strict
+rebind requires every old entry to remain identical, authenticates one or more
+new entries, preserves all four reservoirs, both matchup-stat streams, and the
+absolute PFSP clock, cold-starts the new IDs, and publishes a rebound checkpoint
+before further training. Removal/replacement remains fail-closed because stored
+reservoir provenance may name an old opponent; monotonic growth is supported up
+to the configured capacity, while eviction requires a future versioned
+provenance migration or a new lineage.
+
+`scripts/stage10_train.py`, `scripts/stage10_evaluate.py`, and
+`scripts/stage10_archive.py` provide bounded training, deterministic both-seat
+full-game evidence, and alias/race-safe archive mutation. The trainer exposes
+every mixture and hard-state setting plus an optional frozen-champion exploiter
+profile; `add-exploiter` accepts that Stage 10 envelope, validates its bound
+archive, and exports its embedded canonical base before publication.
+
+Production evaluation runner version 2 JIT-batches all frozen boards and both
+seat orientations for one policy pairing, freezes completed lanes, and reports
+device-accumulated legality failures after one compact transfer. A production
+promotion now requires at least 32 independent boards per seat, with 32–64
+recommended, as well as at least eight archive opponents and nonempty
+training/hard-mining seed evidence. Champion insertion reconstructs and
+validates the canonical report, verifies exact runner and candidate provenance,
+and exports the embedded base checkpoint before immutable publication.
+Training binds source bytes through the locked inode, checks their digest
+around deserialization, and atomically refuses a late first output unless
+in-place or explicit overwrite authority exists.
+PFSP boundary refresh retains the existing collector/PPO callable identities
+and compilation caches while updating plan, archive, and runtime bindings; only
+new group lane shapes compile lazily. Promotion evidence remains greedy and
+identity-symmetry deterministic, so its confidence interval is over independent
+boards rather than repeated orientations.
+The detailed frozen contract and operating commands are recorded in
+`docs/stage10.md`.
+
+`make test-stage10` passes all 153 Stage 10 tests in 141.45 seconds, the full
+repository passes all 883 tests in 704.78 seconds, and `make stage10-smoke`
+passes its explicitly synthetic contract checks. This worktree still contains
+no trained Stage 7–10 policy, no real 8–16-entry archive, and no held-out
+full-profile promotion report. Those missing gameplay artifacts are not
+synthesized or claimed, so Stage 10 remains in progress.
 
 ---
 

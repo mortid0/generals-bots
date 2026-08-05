@@ -33,6 +33,11 @@ from training import symmetry as S
 LEARNER_STATE_VERSION = 1
 OPTIMIZER_STATE_VERSION = 1
 PPO_OBJECTIVE_VERSION = 3
+# Stage 10 keeps the original all-seat PPO path byte-for-byte compatible and
+# adds an explicitly versioned masked-actor variant. The latter trains the
+# centralized critic on every perspective but excludes frozen opponent seats
+# from actor-side normalization, losses, regularizers, and diagnostics.
+POPULATION_PPO_OBJECTIVE_VERSION = 1
 MIXED_PRECISION_POLICY_VERSION = 1
 _UINT32_MASK = (1 << 32) - 1
 _UINT64_MAX = (1 << 64) - 1
@@ -261,6 +266,7 @@ class PPOMinibatch(NamedTuple):
     returns: jnp.ndarray
     old_values: jnp.ndarray
     opening_mask: jnp.ndarray
+    actor_mask: jnp.ndarray | None = None
 
 
 class LossDiagnostics(NamedTuple):
@@ -285,6 +291,7 @@ class LossDiagnostics(NamedTuple):
     selected_build_count: jnp.ndarray
     actor_logit_rms: jnp.ndarray
     critic_value_rms: jnp.ndarray
+    actor_sample_count: jnp.ndarray | None = None
 
 
 class PPODiagnostics(NamedTuple):
@@ -443,26 +450,99 @@ def generalized_advantage_estimate(
     return Advantages(values=advantages, returns=advantages + values)
 
 
-def normalize_advantages(advantages, epsilon: float = 1.0e-8):
-    """Normalize once over the complete training batch with finite fallback."""
+def normalize_advantages(
+    advantages,
+    epsilon: float = 1.0e-8,
+    *,
+    mask=None,
+):
+    """Normalize actor advantages with an optional frozen-opponent mask.
+
+    The unmasked path deliberately retains the Stage 6 arithmetic. Stage 10
+    supplies a ``(T,B,2)`` mask and computes both moments only from seats
+    controlled by the learner. Excluded values are returned as exact zeroes so
+    they cannot leak into actor gradients after minibatch gathering.
+    """
     advantages = jnp.asarray(advantages, dtype=jnp.float32)
-    mean = jnp.mean(advantages, dtype=jnp.float32)
-    variance = jnp.mean(jnp.square(advantages - mean), dtype=jnp.float32)
+    if mask is None:
+        mean = jnp.mean(advantages, dtype=jnp.float32)
+        variance = jnp.mean(
+            jnp.square(advantages - mean), dtype=jnp.float32
+        )
+        selected = advantages
+    else:
+        mask = jnp.asarray(mask, dtype=bool)
+        if mask.shape != advantages.shape:
+            raise ValueError(
+                "advantage mask must match advantages: "
+                f"got {mask.shape} and {advantages.shape}"
+            )
+        count = jnp.sum(mask.astype(jnp.float32), dtype=jnp.float32)
+        count = jnp.maximum(count, jnp.float32(1.0))
+        mean = jnp.sum(
+            jnp.where(mask, advantages, jnp.float32(0.0)),
+            dtype=jnp.float32,
+        ) / count
+        variance = jnp.sum(
+            jnp.where(
+                mask,
+                jnp.square(advantages - mean),
+                jnp.float32(0.0),
+            ),
+            dtype=jnp.float32,
+        ) / count
+        selected = jnp.where(mask, advantages, mean)
     std = jnp.sqrt(variance)
     denominator = jnp.maximum(std, jnp.asarray(epsilon, dtype=jnp.float32))
-    return NormalizedAdvantages((advantages - mean) / denominator, mean, std)
+    normalized = (selected - mean) / denominator
+    if mask is not None:
+        normalized = jnp.where(mask, normalized, jnp.float32(0.0))
+    return NormalizedAdvantages(normalized, mean, std)
 
 
-def clipped_policy_objective(new_log_probs, old_log_probs, advantages, clip):
+def clipped_policy_objective(
+    new_log_probs,
+    old_log_probs,
+    advantages,
+    clip,
+    *,
+    mask=None,
+):
     """Return PPO policy loss, ratios, and per-sample clipping decisions."""
     new_log_probs = jnp.asarray(new_log_probs, dtype=jnp.float32)
     old_log_probs = jnp.asarray(old_log_probs, dtype=jnp.float32)
     advantages = jnp.asarray(advantages, dtype=jnp.float32)
-    ratio = jnp.exp(new_log_probs - old_log_probs)
+    if mask is not None:
+        mask = jnp.asarray(mask, dtype=bool)
+        if mask.shape != advantages.shape:
+            raise ValueError("policy mask must match policy samples")
+        # Frozen actions may come from a completely different policy family.
+        # Make their ratio exactly one before any exponential or product, not
+        # merely at the final reduction, so inactive infinities cannot form
+        # NaNs or contaminate reverse-mode derivatives.
+        safe_new_log_probs = jnp.where(
+            mask, new_log_probs, jnp.float32(0.0)
+        )
+        safe_old_log_probs = jnp.where(
+            mask, old_log_probs, jnp.float32(0.0)
+        )
+        log_delta = safe_new_log_probs - safe_old_log_probs
+        advantages = jnp.where(mask, advantages, jnp.float32(0.0))
+    else:
+        log_delta = new_log_probs - old_log_probs
+    ratio = jnp.exp(log_delta)
     clipped_ratio = jnp.clip(ratio, 1.0 - clip, 1.0 + clip)
     unclipped = ratio * advantages
     clipped = clipped_ratio * advantages
-    loss = -jnp.mean(jnp.minimum(unclipped, clipped), dtype=jnp.float32)
+    selected = jnp.minimum(unclipped, clipped)
+    if mask is None:
+        loss = -jnp.mean(selected, dtype=jnp.float32)
+    else:
+        count = jnp.sum(mask.astype(jnp.float32), dtype=jnp.float32)
+        loss = -jnp.sum(
+            jnp.where(mask, selected, jnp.float32(0.0)),
+            dtype=jnp.float32,
+        ) / jnp.maximum(count, jnp.float32(1.0))
     # Standard PPO clip fraction counts every ratio outside the clip band.
     was_clipped = jnp.abs(ratio - 1.0) > clip
     return loss, ratio, was_clipped
@@ -539,6 +619,7 @@ def build_probability_floor_loss(
     *,
     probability_floor: float,
     coefficient: float,
+    sample_mask=None,
 ):
     """Exact legal-build-only probability-floor penalty.
 
@@ -547,13 +628,28 @@ def build_probability_floor_loss(
     """
     build_log_probs = jnp.asarray(build_log_probs, dtype=jnp.float32)
     eligible = jnp.asarray(eligible, dtype=bool)
+    reduction_mask = None
+    if sample_mask is not None:
+        sample_mask = jnp.asarray(sample_mask, dtype=bool)
+        if sample_mask.shape != build_log_probs.shape:
+            raise ValueError("build-floor sample mask must match samples")
+        eligible = eligible & sample_mask
+        reduction_mask = sample_mask
     log_floor = jnp.log(jnp.asarray(probability_floor, dtype=jnp.float32))
     safe_log_prob = jnp.where(eligible, build_log_probs, log_floor)
     shortfall = jax.nn.relu(log_floor - safe_log_prob)
     per_sample = jnp.where(eligible, jnp.square(shortfall), 0.0)
-    return jnp.asarray(coefficient, dtype=jnp.float32) * jnp.mean(
-        per_sample, dtype=jnp.float32
-    )
+    if reduction_mask is None:
+        mean = jnp.mean(per_sample, dtype=jnp.float32)
+    else:
+        count = jnp.sum(
+            reduction_mask.astype(jnp.float32), dtype=jnp.float32
+        )
+        mean = jnp.sum(
+            jnp.where(reduction_mask, per_sample, jnp.float32(0.0)),
+            dtype=jnp.float32,
+        ) / jnp.maximum(count, jnp.float32(1.0))
+    return jnp.asarray(coefficient, dtype=jnp.float32) * mean
 
 
 def resolve_decay_gradient_steps(
@@ -784,6 +880,8 @@ def gather_minibatch(
     normalized_advantages,
     returns,
     flat_indices,
+    *,
+    actor_training_mask=None,
 ) -> PPOMinibatch:
     """Gather raw ``(time, game, seat)`` samples and lazily derive inputs."""
     time_count, batch_size, _ = _sample_shape(steps)
@@ -832,6 +930,18 @@ def gather_minibatch(
     ).reshape(-1)[flat_indices]
     full_old_values = steps.values.full_value.reshape(-1)[flat_indices]
     opening_old_values = steps.values.opening_value.reshape(-1)[flat_indices]
+    actor_mask = None
+    if actor_training_mask is not None:
+        actor_training_mask = jnp.asarray(actor_training_mask)
+        expected_mask_shape = (batch_size, R.NUM_PLAYERS)
+        if actor_training_mask.shape != expected_mask_shape:
+            raise ValueError(
+                "actor_training_mask must have shape "
+                f"{expected_mask_shape}, got {actor_training_mask.shape}"
+            )
+        if actor_training_mask.dtype != jnp.bool_:
+            raise TypeError("actor_training_mask must have dtype bool")
+        actor_mask = actor_training_mask[game_indices, seats]
     return PPOMinibatch(
         actor_inputs=actor_inputs,
         critic_inputs=critic_inputs,
@@ -843,11 +953,34 @@ def gather_minibatch(
             opening_mask, opening_old_values, full_old_values
         ),
         opening_mask=opening_mask,
+        actor_mask=actor_mask,
     )
 
 
 def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
     compute_dtype = mixed_precision_policy(config).compute_dtype
+    actor_mask = batch.actor_mask
+    if actor_mask is not None:
+        actor_mask = jnp.asarray(actor_mask)
+        if actor_mask.ndim != 1:
+            raise ValueError("minibatch actor_mask must have shape (N,)")
+        if actor_mask.dtype != jnp.bool_:
+            raise TypeError("minibatch actor_mask must have dtype bool")
+
+    def actor_mean(value):
+        value = jnp.asarray(value, dtype=jnp.float32)
+        if actor_mask is None:
+            return jnp.mean(value, axis=0, dtype=jnp.float32)
+        if value.shape[0] != actor_mask.shape[0]:
+            raise ValueError("actor metric must match actor_mask samples")
+        weights = actor_mask.astype(jnp.float32)
+        expanded = weights.reshape((weights.shape[0],) + (1,) * (value.ndim - 1))
+        count = jnp.sum(weights, dtype=jnp.float32)
+        return jnp.sum(
+            jnp.where(expanded.astype(bool), value, jnp.float32(0.0)),
+            axis=0,
+            dtype=jnp.float32,
+        ) / jnp.maximum(count, jnp.float32(1.0))
 
     def score_one(inputs, action):
         outputs = actor_forward_train(actor_params, inputs, compute_dtype)
@@ -889,10 +1022,13 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         batch.old_log_probs,
         batch.advantages,
         config.clip_epsilon,
+        mask=actor_mask,
     )
     log_ratio = new_log_probs.astype(jnp.float32) - batch.old_log_probs.astype(
         jnp.float32
     )
+    if actor_mask is not None:
+        log_ratio = jnp.where(actor_mask, log_ratio, jnp.float32(0.0))
     full_value_loss = masked_clipped_value_objective(
         full_predictions,
         batch.old_values,
@@ -914,7 +1050,7 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         (jnp.float32(1.0) - opening_sample_frequency) * full_value_loss
         + opening_sample_frequency * opening_value_loss
     )
-    mean_entropies = jnp.mean(entropies.astype(jnp.float32), axis=0)
+    mean_entropies = actor_mean(entropies)
     entropy_bonus = (
         jnp.float32(config.entropy_type_coefficient) * mean_entropies[0]
         + jnp.float32(config.entropy_move_coefficient) * mean_entropies[1]
@@ -925,6 +1061,7 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         build_eligible,
         probability_floor=config.build_floor_probability,
         coefficient=config.build_floor_coefficient,
+        sample_mask=actor_mask,
     )
     total = (
         policy_loss
@@ -933,7 +1070,12 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         - entropy_bonus
     ).astype(jnp.float32)
     selected_build = batch.actions[:, 0] == P.ENGINE_KIND_BUILD
-    eligible_build = build_eligible.astype(jnp.float32)
+    actor_build_eligible = (
+        build_eligible
+        if actor_mask is None
+        else build_eligible & actor_mask
+    )
+    eligible_build = actor_build_eligible.astype(jnp.float32)
     legal_build_counts = jax.vmap(
         lambda inputs: jnp.sum(
             inputs.build_mask, dtype=jnp.float32
@@ -950,13 +1092,18 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
     )
     eligible_build_probability_sum = jnp.sum(
         jnp.where(
-            build_eligible,
+            actor_build_eligible,
             jnp.exp(build_log_probs.astype(jnp.float32)),
             jnp.float32(0.0),
         ),
         dtype=jnp.float32,
     )
     eligible_build_count = jnp.sum(eligible_build, dtype=jnp.float32)
+    actor_sample_count = (
+        jnp.asarray(batch.actions.shape[0], dtype=jnp.float32)
+        if actor_mask is None
+        else jnp.sum(actor_mask.astype(jnp.float32), dtype=jnp.float32)
+    )
     diagnostics = LossDiagnostics(
         total_loss=total,
         policy_loss=policy_loss,
@@ -968,19 +1115,16 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         entropy_move=mean_entropies[1],
         entropy_build=mean_entropies[2],
         build_floor_loss=floor_loss,
-        approximate_kl=jnp.mean(
-            (ratios - jnp.float32(1.0)) - log_ratio,
-            dtype=jnp.float32,
+        approximate_kl=actor_mean(
+            (ratios - jnp.float32(1.0)) - log_ratio
         ),
-        clip_fraction=jnp.mean(clipped.astype(jnp.float32), dtype=jnp.float32),
-        eligible_build_frequency=jnp.mean(
-            eligible_build, dtype=jnp.float32
-        ),
+        clip_fraction=actor_mean(clipped.astype(jnp.float32)),
+        eligible_build_frequency=actor_mean(eligible_build),
         eligible_build_probability_sum=eligible_build_probability_sum,
         eligible_build_count=eligible_build_count,
         eligible_build_site_entropy_sum=jnp.sum(
             jnp.where(
-                build_eligible,
+                actor_build_eligible,
                 build_site_entropies,
                 jnp.float32(0.0),
             ),
@@ -988,22 +1132,28 @@ def _loss(actor_params, critic_params, batch: PPOMinibatch, config: PPOConfig):
         ),
         eligible_build_site_entropy_normalized_sum=jnp.sum(
             jnp.where(
-                build_eligible,
+                actor_build_eligible,
                 normalized_site_entropies,
                 jnp.float32(0.0),
             ),
             dtype=jnp.float32,
         ),
-        selected_build_frequency=jnp.mean(
-            selected_build.astype(jnp.float32), dtype=jnp.float32
+        selected_build_frequency=actor_mean(
+            selected_build.astype(jnp.float32)
         ),
         selected_build_count=jnp.sum(
-            selected_build.astype(jnp.float32), dtype=jnp.float32
+            jnp.where(
+                actor_mask if actor_mask is not None else True,
+                selected_build,
+                False,
+            ).astype(jnp.float32),
+            dtype=jnp.float32,
         ),
-        actor_logit_rms=jnp.sqrt(jnp.mean(logit_means, dtype=jnp.float32)),
+        actor_logit_rms=jnp.sqrt(actor_mean(logit_means)),
         critic_value_rms=jnp.sqrt(
             jnp.mean(jnp.square(predictions), dtype=jnp.float32)
         ),
+        actor_sample_count=actor_sample_count,
     )
     return total, diagnostics
 
@@ -1109,11 +1259,48 @@ def _adam_update(
 
 def _aggregate_minibatch_diagnostics(
     diagnostics: _MinibatchDiagnostics,
+    *,
+    actor_masked: bool = False,
 ) -> PPODiagnostics:
+    if type(actor_masked) is not bool:
+        raise TypeError("actor_masked must be a bool")
     losses = diagnostics.losses
 
     def mean(value):
         return jnp.mean(value, axis=0, dtype=jnp.float32)
+
+    if actor_masked:
+        actor_counts = losses.actor_sample_count.astype(jnp.float32)
+        actor_count = jnp.sum(actor_counts, axis=0, dtype=jnp.float32)
+
+        def actor_mean(value):
+            weighted = jnp.sum(
+                value.astype(jnp.float32) * actor_counts,
+                axis=0,
+                dtype=jnp.float32,
+            )
+            return jnp.where(
+                actor_count > 0.0,
+                weighted / jnp.maximum(actor_count, jnp.float32(1.0)),
+                jnp.float32(0.0),
+            )
+
+        max_approximate_kl = jnp.where(
+            actor_count > 0.0,
+            jnp.max(
+                jnp.where(
+                    actor_counts > 0.0,
+                    losses.approximate_kl,
+                    -jnp.inf,
+                ),
+                axis=0,
+            ),
+            jnp.float32(0.0),
+        )
+    else:
+        # Keep the Stage 6--9 reduction jaxpr and rounding unchanged.
+        actor_mean = mean
+        max_approximate_kl = jnp.max(losses.approximate_kl, axis=0)
 
     eligible_count = jnp.sum(
         losses.eligible_build_count, axis=0, dtype=jnp.float32
@@ -1167,7 +1354,7 @@ def _aggregate_minibatch_diagnostics(
 
     return PPODiagnostics(
         total_loss=mean(losses.total_loss),
-        policy_loss=mean(losses.policy_loss),
+        policy_loss=actor_mean(losses.policy_loss),
         value_loss=mean(losses.value_loss),
         full_value_loss=phase_mean(
             losses.full_value_loss, full_frequencies
@@ -1176,26 +1363,30 @@ def _aggregate_minibatch_diagnostics(
             losses.opening_value_loss, opening_frequencies
         ),
         opening_sample_frequency=mean(opening_frequencies),
-        entropy_type=mean(losses.entropy_type),
-        entropy_move=mean(losses.entropy_move),
-        entropy_build=mean(losses.entropy_build),
-        build_floor_loss=mean(losses.build_floor_loss),
-        approximate_kl=mean(losses.approximate_kl),
-        max_approximate_kl=jnp.max(losses.approximate_kl, axis=0),
-        clip_fraction=mean(losses.clip_fraction),
-        eligible_build_frequency=mean(losses.eligible_build_frequency),
+        entropy_type=actor_mean(losses.entropy_type),
+        entropy_move=actor_mean(losses.entropy_move),
+        entropy_build=actor_mean(losses.entropy_build),
+        build_floor_loss=actor_mean(losses.build_floor_loss),
+        approximate_kl=actor_mean(losses.approximate_kl),
+        max_approximate_kl=max_approximate_kl,
+        clip_fraction=actor_mean(losses.clip_fraction),
+        eligible_build_frequency=actor_mean(
+            losses.eligible_build_frequency
+        ),
         eligible_build_probability=eligible_probability,
         eligible_build_site_entropy=eligible_site_entropy,
         eligible_build_site_entropy_normalized=(
             eligible_site_entropy_normalized
         ),
-        selected_build_frequency=mean(losses.selected_build_frequency),
+        selected_build_frequency=actor_mean(
+            losses.selected_build_frequency
+        ),
         selected_build_probability=jnp.where(
             eligible_count > 0.0,
             selected_count / eligible_count,
             jnp.float32(0.0),
         ),
-        actor_logit_rms=mean(losses.actor_logit_rms),
+        actor_logit_rms=actor_mean(losses.actor_logit_rms),
         critic_value_rms=mean(losses.critic_value_rms),
         actor_gradient_norm=mean(diagnostics.actor_gradient_norm),
         actor_clipped_gradient_norm=mean(
@@ -1217,12 +1408,17 @@ def _aggregate_minibatch_diagnostics(
     )
 
 
-def make_ppo_update(config: PPOConfig):
-    """Build a jitted multi-epoch PPO update over one rollout chunk."""
+def _make_ppo_update(config: PPOConfig, *, actor_masked: bool):
     if not isinstance(config, PPOConfig):
         raise TypeError("config must be a PPOConfig")
+    if type(actor_masked) is not bool:
+        raise TypeError("actor_masked must be a bool")
 
-    def update(state: LearnerState, chunk: R.RolloutChunk):
+    def update(
+        state: LearnerState,
+        chunk: R.RolloutChunk,
+        actor_training_mask,
+    ):
         time_count, batch_size, sample_count = _sample_shape(chunk.steps)
         if time_count != config.rollout_length:
             raise ValueError(
@@ -1237,6 +1433,26 @@ def make_ppo_update(config: PPOConfig):
         decay_gradient_steps = resolve_decay_gradient_steps(
             config, batch_size
         )
+        if actor_masked:
+            actor_training_mask = jnp.asarray(actor_training_mask)
+            expected_mask_shape = (batch_size, R.NUM_PLAYERS)
+            if actor_training_mask.shape != expected_mask_shape:
+                raise ValueError(
+                    "actor_training_mask must have shape "
+                    f"{expected_mask_shape}, got {actor_training_mask.shape}"
+                )
+            if actor_training_mask.dtype != jnp.bool_:
+                raise TypeError("actor_training_mask must have dtype bool")
+            advantage_mask = jnp.broadcast_to(
+                actor_training_mask[None, :, :],
+                chunk.steps.rewards.shape,
+            )
+        else:
+            if actor_training_mask is not None:
+                raise ValueError(
+                    "the all-seat PPO path does not accept an actor mask"
+                )
+            advantage_mask = None
         values, bootstrap_values = _select_rollout_value_streams(chunk.steps)
         gae = generalized_advantage_estimate(
             chunk.steps.rewards,
@@ -1246,7 +1462,9 @@ def make_ppo_update(config: PPOConfig):
             gamma=config.gamma,
             gae_lambda=config.gae_lambda,
         )
-        normalized = normalize_advantages(gae.values)
+        normalized = normalize_advantages(
+            gae.values, mask=advantage_mask
+        )
         next_rng, shuffle_rng = jrandom.split(state.rng_key)
         epoch_keys = jrandom.split(shuffle_rng, config.num_epochs)
         permutations = jax.vmap(
@@ -1260,7 +1478,11 @@ def make_ppo_update(config: PPOConfig):
         def minibatch_step(carry, indices):
             actor_params, critic_params, optimizer = carry
             batch = gather_minibatch(
-                chunk.steps, normalized.values, gae.returns, indices
+                chunk.steps,
+                normalized.values,
+                gae.returns,
+                indices,
+                actor_training_mask=actor_training_mask,
             )
             (loss, losses), (actor_grad, critic_grad) = jax.value_and_grad(
                 _loss, argnums=(0, 1), has_aux=True
@@ -1301,7 +1523,9 @@ def make_ppo_update(config: PPOConfig):
             (state.actor_params, state.critic_params, state.optimizer_state),
             minibatches,
         )
-        diagnostics = _aggregate_minibatch_diagnostics(diagnostics)
+        diagnostics = _aggregate_minibatch_diagnostics(
+            diagnostics, actor_masked=actor_masked
+        )
         next_state = LearnerState(
             actor_params=actor_params,
             critic_params=critic_params,
@@ -1315,7 +1539,24 @@ def make_ppo_update(config: PPOConfig):
         )
         return next_state, diagnostics
 
-    return jax.jit(update)
+    if actor_masked:
+        return jax.jit(update)
+    return jax.jit(lambda state, chunk: update(state, chunk, None))
+
+
+def make_ppo_update(config: PPOConfig):
+    """Build the Stage 6 all-seat PPO update over one rollout chunk."""
+    return _make_ppo_update(config, actor_masked=False)
+
+
+def make_population_ppo_update(config: PPOConfig):
+    """Build Stage 10 PPO with a runtime (B,2) actor-training mask.
+
+    The centralized critic continues to learn from both seat perspectives.
+    Only actor-side advantage normalization, PPO, entropy, build-floor, KL,
+    clipping, and action diagnostics use the supplied learner-controlled mask.
+    """
+    return _make_ppo_update(config, actor_masked=True)
 
 
 def tree_statistics(tree) -> dict[str, float]:
