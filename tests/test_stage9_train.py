@@ -176,6 +176,90 @@ def test_seed_funnel_reaches_exact_genuine_turn_without_double_observation():
     DR.validate_reservoir(seeded, config, pool, env)
 
 
+def test_seed_funnel_reaches_every_competition_dimension_at_exact_turn_750():
+    """Exercise the production funnel on all ordered 18--21 board sizes."""
+    seed = 20260804
+    env, pool = R.create_competition_pool(
+        jrandom.PRNGKey(seed), len(R.COMPETITION_DIMENSIONS)
+    )
+    curriculum_state = S9._default_curriculum_state()
+    config = DR.config_from_curriculum_state(curriculum_state)
+    assert config == DR.DeathtouchCurriculumConfig()
+
+    collector_state = R.initialize_from_pool(
+        pool,
+        jrandom.PRNGKey(seed + 1),
+        num_envs=len(R.COMPETITION_DIMENSIONS),
+    )
+    session = SimpleNamespace(
+        env=env,
+        pool=pool,
+        collector_state=collector_state,
+        config=SimpleNamespace(
+            gamma=0.999,
+            truncation_bootstrap_capacity=R.TRUNCATION_BOOTSTRAP_CAPACITY,
+        ),
+        curriculum_state=curriculum_state,
+        run_provenance=K.RunProvenance(initial_seed=seed),
+    )
+
+    seeded = T._seed_deathtouch_reservoir(session, config)
+    resumed = R.resume(seeded.snapshot, pool, env)
+
+    assert env.mode == "competition"
+    assert tuple(sorted(map(tuple, np.asarray(pool.grid_dims)))) == (
+        R.COMPETITION_DIMENSIONS
+    )
+    assert seeded.size == seeded.bootstrap_lanes == len(
+        R.COMPETITION_DIMENSIONS
+    )
+    assert seeded.eligible_seen == seeded.injected_lanes == 0
+    assert tuple(
+        sorted(map(tuple, np.asarray(resumed.game_state.grid_dims)))
+    ) == R.COMPETITION_DIMENSIONS
+    np.testing.assert_array_equal(
+        resumed.game_state.time,
+        np.full(
+            (len(R.COMPETITION_DIMENSIONS),),
+            config.window_start,
+            dtype=np.int32,
+        ),
+    )
+    np.testing.assert_array_equal(
+        resumed.observations.turn,
+        np.full(
+            (len(R.COMPETITION_DIMENSIONS), 2),
+            config.window_start,
+            dtype=np.int32,
+        ),
+    )
+    np.testing.assert_array_equal(
+        resumed.episode_steps,
+        np.full(
+            (len(R.COMPETITION_DIMENSIONS),),
+            config.window_start,
+            dtype=np.int32,
+        ),
+    )
+    np.testing.assert_array_equal(
+        resumed.opening_episode,
+        np.zeros((len(R.COMPETITION_DIMENSIONS),), dtype=bool),
+    )
+    np.testing.assert_array_equal(
+        resumed.episode_horizon,
+        np.full(
+            (len(R.COMPETITION_DIMENSIONS),),
+            env.truncation,
+            dtype=np.int32,
+        ),
+    )
+    np.testing.assert_array_equal(
+        DR.eligibility_by_lane(resumed, config),
+        np.ones((len(R.COMPETITION_DIMENSIONS),), dtype=bool),
+    )
+    DR.validate_reservoir(seeded, config, pool, env)
+
+
 @dataclasses.dataclass(frozen=True)
 class _DriverSession:
     learner_state: object

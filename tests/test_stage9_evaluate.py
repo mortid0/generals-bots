@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import jax.numpy as jnp
+import jax.random as jrandom
 import numpy as np
 import pytest
 
@@ -17,6 +18,7 @@ from generals.core.env import GeneralsEnv
 from scripts import stage9_evaluate as E
 from training import build_reservoir as BR
 from training import deathtouch_reservoir as DR
+from training import network as N
 from training import policy as P
 from training import tactical as T
 
@@ -741,6 +743,92 @@ def test_quiet_real_continuation_uses_current_tactical_api_and_stays_legal(
     assert result["score"] == 0.0
     assert result["resolver_action_legal"] is True
     assert result["resolver_engagements"] == 0
+
+
+def test_competition_continuation_engages_resolver_with_real_fog_and_actor(
+    monkeypatch,
+):
+    env = GeneralsEnv(mode="competition", pool_size=1)
+    state = env._make_single_state_fixed(
+        jrandom.PRNGKey(1_234), 18, 21
+    )
+    enemy_row, enemy_col = map(
+        int, np.asarray(state.general_positions[1])
+    )
+    height, width = map(int, np.asarray(state.grid_dims))
+    source_candidates = tuple(
+        site
+        for site in (
+            (enemy_row - 1, enemy_col),
+            (enemy_row + 1, enemy_col),
+            (enemy_row, enemy_col - 1),
+            (enemy_row, enemy_col + 1),
+        )
+        if 0 <= site[0] < height
+        and 0 <= site[1] < width
+        and bool(state.passable[site])
+        and bool(state.ownership_neutral[site])
+    )
+    assert source_candidates
+    source = source_candidates[0]
+
+    ownership = state.ownership.at[:, source[0], source[1]].set(False)
+    ownership = ownership.at[0, source[0], source[1]].set(True)
+    state = state._replace(
+        armies=state.armies.at[source].set(9),
+        ownership=ownership,
+        ownership_neutral=state.ownership_neutral.at[source].set(False),
+        time=jnp.int32(800),
+    )
+
+    frames = []
+    memories = []
+    for seat in (0, 1):
+        frame, memory = E._observe(env, state, seat, None)
+        frames.append(frame)
+        memories.append(memory)
+    known = E._known_mask(frames[0], state)
+    active = E._active_mask(state)
+    target = (enemy_row, enemy_col)
+    assert bool(known[source])
+    assert bool(known[target])
+    assert bool(memories[0].enemy_general[target])
+    assert bool(jnp.any(active & ~known))
+
+    continuation = E.Continuation(
+        state=state,
+        frames=(frames[0], frames[1]),
+        memories=(memories[0], memories[1]),
+        turn=800,
+        sha256=E._context_sha256(state, tuple(frames), tuple(memories)),
+    )
+    resolver_calls = []
+    resolve = T.resolve_tactical_action
+
+    def recording_resolve(*args, **kwargs):
+        decision = resolve(*args, **kwargs)
+        resolver_calls.append((kwargs, decision))
+        return decision
+
+    monkeypatch.setattr(E.T, "resolve_tactical_action", recording_resolve)
+    result = E.play_continuation(
+        env,
+        continuation,
+        actor_params=N.init_actor(jrandom.PRNGKey(17)),
+        resolver_seat=0,
+        symmetry=0,
+        end_turn=800,
+    )
+
+    assert result["turns_played"] == 1
+    assert result["resolver_engagements"] == 1
+    assert result["resolver_action_legal"] is True
+    assert len(resolver_calls) == 1
+    resolver_kwargs, decision = resolver_calls[0]
+    np.testing.assert_array_equal(resolver_kwargs["known_mask"], known)
+    assert bool(resolver_kwargs["enemy_general_known"])
+    assert bool(decision.engaged)
+    assert bool(T.is_action_legal(state, 0, decision.action))
 
 
 def test_direct_script_help_imports_from_repository_root():

@@ -1157,11 +1157,14 @@ immediate tactical cases at deployment.
 - Continuous signed countdown and active flag through FiLM.
 - Discovered-enemy-general distance plane.
 - Immediate `army >= 2` touch-source planes.
-- Geodesic threat/control fields around both generals.
+- Own- and discovered-enemy-general geodesic distance planes plus visible
+  threat-source and source-sampled proximity planes; relative reach/control
+  remains implicit in the paired distances rather than a dedicated plane.
 - A continuation reservoir concentrated around turns 750–850, sourced from
   genuine trajectories and mixed with ordinary full games through the same
   host-boundary `snapshot_lanes`/`inject_snapshot_lanes` contract as Stage 8.
-- Metrics split into pre-800, transition, and post-800 regimes.
+- Metrics split into pre-750, inclusive 750–850 transition, and post-850
+  regimes, centered on the turn-800 rule boundary.
 
 ### Exact tactical layer
 
@@ -1191,12 +1194,16 @@ mutual-touch draw into survival. The layer must account for:
 - Add turn-799/turn-800 pairs.
 - Exhaustively enumerate small local army configurations and compare tactical
   predictions with the engine transition.
+- Run deterministic randomized differential fuzz on generated competition
+  topologies and exact-legal joint actions.
 - Verify both seats in exact ties.
 - Verify the rule layer never emits an illegal action.
 
 ### Exit gate
 
-- Zero mismatches against the engine on the exhaustive/local generated suite.
+- Zero winner/done/outcome mismatches against the engine on both the declared
+  54-state bounded-local suite and at least 10,000 seeded exact-legal joints on
+  generated competition boards.
 - The trained policy plus resolver substantially outperforms the policy-only
   ablation on held-out 750–900 continuations.
 
@@ -1246,6 +1253,18 @@ all 78,960 composed-engine pairs prove that restricting the opponent to the
 bounded response set preserves the exhaustive worst outcome for every actor
 fallback.
 
+Deterministic randomized differential fuzz adds 12,288 seeded comparisons:
+16 generated competition topologies × eight randomized live-state strata × 96
+exact-legal joints. Sampling is split evenly between uniform legal actions and
+local tactical candidates. Turn assignment rotates independently by topology,
+so every stratum slot covers all eight configured fuzz turns exactly twice
+rather than being bound to one phase. The corpus covers every ordered 18–21
+dimension,
+generals on board edges and adjacent to one another, generals beside mountains
+and built castles, and at least two simultaneous finishing sources per side.
+Predictor winner, terminal status, and perspective outcome have zero mismatches
+against the composed engine.
+
 The held-out evaluator deterministically scans bounded, ascending candidate
 seeds per ordered dimension for exact turn-750 continuations, audits training
 seed skips and early-terminal rejections, and requires every qualifying quota
@@ -1256,10 +1275,17 @@ a board-clustered 95% Student-t lower-confidence gate above a margin of at
 least 0.05. Weaker margins, changed horizons, and the quick profile are
 explicitly gate-ineligible.
 
-`make test-stage9` passes all 282 Stage 9 acceptance and regression tests in
-190.96 seconds, `make stage9-smoke` passes the frozen-feature, exact-reservoir,
+Integration coverage also advances the default Stage 9 seed funnel on all 16
+competition dimensions and checks that physical state, both wire turns, and
+episode counters land exactly at turn 750. The evaluator hot path runs a
+randomly initialized actor on a real 18×21 competition state under partial
+fog, observes a resolver engagement through the real `known_mask`, and verifies
+that the emitted action is exact-legal.
+
+`make test-stage9` passes all 286 Stage 9 acceptance and regression tests in
+221.96 seconds, `make stage9-smoke` passes the frozen-feature, exact-reservoir,
 legal-defense, and engine-parity checks, and the complete worktree passes all
-726 repository tests in 546.44 seconds. No trained Stage 9 checkpoint or
+730 repository tests in 564.17 seconds. No trained Stage 9 checkpoint or
 held-out gameplay report exists in this worktree, so policy competence and the
 resolver-versus-policy-only performance gate are not claimed. Stage 9 remains
 in progress at that gameplay exit gate.

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from generals.core import game
+from generals.core.env import GeneralsEnv
 from generals.modifiers import build_castles as bc
 from generals.modifiers import deathtouch as dt
 from training import tactical as tactical
@@ -222,6 +223,31 @@ def test_resolver_takes_an_unopposed_forced_touch_for_both_seats(attacker):
     assert int(decision.worst_outcome) == tactical.WIN
     assert tuple(map(int, decision.action)) == expected
     assert bool(tactical.is_action_legal(state, attacker, decision.action))
+
+
+def test_direct_finish_wins_a_continue_tie_over_the_actor_fallback():
+    """Pin the deliberately aggressive post-threshold tie-break."""
+    state = give(board(time=800), 0, (0, 4), 5)
+    state = give(state, 1, (1, 4), 10)
+    state = give(state, 0, (3, 3), 80)
+    fallback = build(3, 3)
+    opponent = tactical.enumerate_local_actions(state, 1, PASS)
+    outcomes = jax.vmap(
+        lambda response: tactical.predict_joint_outcome(
+            state, jnp.stack([fallback, response]), 0
+        ).outcome
+    )(opponent.actions)
+    fallback_worst = jnp.min(
+        jnp.where(opponent.valid, outcomes, tactical.WIN)
+    )
+
+    decision = tactical.resolve_tactical_action(state, 0, fallback)
+
+    assert int(fallback_worst) == tactical.CONTINUE
+    assert bool(decision.engaged)
+    assert int(decision.worst_outcome) == tactical.CONTINUE
+    assert tuple(map(int, decision.action)) == (0, 0, 4, RIGHT, 0)
+    assert bool(decision.overrode_fallback)
 
 
 @pytest.mark.parametrize("defender", [0, 1])
@@ -631,6 +657,529 @@ def test_bounded_opponent_candidates_are_minimax_complete():
         )
     )
     assert checked == 78_960
+
+
+_FUZZ_STRATA = (
+    "opening",
+    "adjacent",
+    "edge",
+    "mountain",
+    "castle",
+    "random",
+    "random",
+    "random",
+)
+_FUZZ_VARIANTS_PER_TOPOLOGY = len(_FUZZ_STRATA)
+_FUZZ_ACTIONS_PER_STATE = 96
+_FUZZ_UNIFORM_ACTIONS = _FUZZ_ACTIONS_PER_STATE // 2
+_FUZZ_TURNS = (0, 799, 800, 801, 798, 850, 49, 900)
+
+
+def _fuzz_neighbors(site, passable, height, width):
+    row, col = site
+    return tuple(
+        (next_row, next_col)
+        for next_row, next_col in (
+            (row - 1, col),
+            (row + 1, col),
+            (row, col - 1),
+            (row, col + 1),
+        )
+        if (
+            0 <= next_row < height
+            and 0 <= next_col < width
+            and passable[next_row, next_col]
+        )
+    )
+
+
+def _fuzz_layout(base, rng, variant):
+    """Choose generals and two disjoint finishing sources for each side."""
+    height, width = map(int, base.grid_dims)
+    passable = np.asarray(base.passable, dtype=bool)
+    mountains = np.asarray(base.mountains, dtype=bool)
+    eligible = tuple(
+        (row, col)
+        for row in range(height)
+        for col in range(width)
+        if (
+            passable[row, col]
+            and len(
+                _fuzz_neighbors(
+                    (row, col), passable, height, width
+                )
+            )
+            >= 2
+        )
+    )
+    eligible_set = set(eligible)
+
+    def sources_for_pair(pair):
+        general_0, general_1 = pair
+        if general_0 == general_1:
+            return None
+        choices_0 = tuple(
+            itertools.combinations(
+                _fuzz_neighbors(
+                    general_0, passable, height, width
+                ),
+                2,
+            )
+        )
+        choices_1 = tuple(
+            itertools.combinations(
+                _fuzz_neighbors(
+                    general_1, passable, height, width
+                ),
+                2,
+            )
+        )
+        compatible = tuple(
+            (sources_0, sources_1)
+            for sources_0 in choices_0
+            for sources_1 in choices_1
+            if set(sources_0).isdisjoint(sources_1)
+        )
+        if not compatible:
+            return None
+        selected = compatible[int(rng.integers(len(compatible)))]
+        return pair, selected[0], selected[1]
+
+    stratum = _FUZZ_STRATA[variant]
+    if stratum == "opening":
+        original = tuple(
+            tuple(map(int, position))
+            for position in np.asarray(base.general_positions)
+        )
+        selected = sources_for_pair(original)
+        if selected is not None:
+            return selected, stratum
+
+    if stratum == "adjacent":
+        candidates = [
+            (site, neighbor)
+            for site in eligible
+            for neighbor in _fuzz_neighbors(
+                site, passable, height, width
+            )
+            if neighbor in eligible_set and site < neighbor
+        ]
+    elif stratum == "edge":
+        edge = [
+            site
+            for site in eligible
+            if (
+                site[0] in (0, height - 1)
+                or site[1] in (0, width - 1)
+            )
+        ]
+        candidates = list(itertools.combinations(edge, 2))
+    elif stratum == "mountain":
+        beside_mountain = [
+            site
+            for site in eligible
+            if any(
+                mountains[neighbor]
+                for neighbor in (
+                    (site[0] - 1, site[1]),
+                    (site[0] + 1, site[1]),
+                    (site[0], site[1] - 1),
+                    (site[0], site[1] + 1),
+                )
+                if (
+                    0 <= neighbor[0] < height
+                    and 0 <= neighbor[1] < width
+                )
+            )
+        ]
+        candidates = list(
+            itertools.combinations(beside_mountain, 2)
+        )
+    else:
+        candidates = [
+            tuple(
+                eligible[index]
+                for index in rng.choice(
+                    len(eligible), size=2, replace=False
+                )
+            )
+            for _ in range(4096)
+        ]
+
+    rng.shuffle(candidates)
+    for pair in candidates:
+        selected = sources_for_pair(pair)
+        if selected is not None:
+            return selected, stratum
+    raise AssertionError(
+        f"generated competition topology has no {stratum} fuzz layout"
+    )
+
+
+def _randomized_competition_state(base, rng, variant, turn):
+    """Randomize valid live fields without changing generated terrain."""
+    (generals_pair, sources_0, sources_1), stratum = (
+        _fuzz_layout(base, rng, variant)
+    )
+    general_0, general_1 = generals_pair
+    passable = np.asarray(base.passable, dtype=bool).copy()
+    mountains = np.asarray(base.mountains, dtype=bool).copy()
+    height, width = map(int, base.grid_dims)
+
+    owner_code = rng.choice(
+        3, size=passable.shape, p=(0.36, 0.36, 0.28)
+    )
+    ownership = np.stack(
+        [
+            (owner_code == 0) & passable,
+            (owner_code == 1) & passable,
+        ]
+    )
+
+    def force_owner(site, seat):
+        ownership[:, site[0], site[1]] = False
+        ownership[seat, site[0], site[1]] = True
+
+    force_owner(general_0, 0)
+    force_owner(general_1, 1)
+    for source in sources_0:
+        force_owner(source, 1)
+    for source in sources_1:
+        force_owner(source, 0)
+
+    generals = np.zeros_like(passable)
+    generals[general_0] = True
+    generals[general_1] = True
+    owned = np.any(ownership, axis=0)
+    castles = (
+        (rng.random(passable.shape) < 0.035)
+        & owned
+        & ~generals
+    )
+    if stratum == "castle":
+        for source_group in (sources_0, sources_1):
+            castle_site = next(
+                site
+                for site in source_group
+                if site not in generals_pair
+            )
+            castles[castle_site] = True
+
+    army_values = np.asarray(
+        (1, 1, 2, 2, 3, 4, 5, 8, 13, 34, 35, 47, 64, 127),
+        dtype=np.int32,
+    )
+    armies = np.zeros(passable.shape, dtype=np.int32)
+    armies[owned] = rng.choice(
+        army_values, size=int(np.count_nonzero(owned))
+    )
+    armies[general_0] = np.int32(rng.integers(1, 5))
+    armies[general_1] = np.int32(rng.integers(1, 5))
+    source_armies = np.asarray((8, 16, 32, 64), dtype=np.int32)
+    for source in sources_0 + sources_1:
+        armies[source] = rng.choice(source_armies)
+
+    # Guarantee that both seats contribute legal build actions to the
+    # exhaustive action distribution, even on a castle-dense randomization.
+    for seat in (0, 1):
+        build_sites = np.argwhere(
+            ownership[seat] & ~generals & ~castles
+        )
+        assert build_sites.size
+        build_site = tuple(
+            map(
+                int,
+                build_sites[int(rng.integers(len(build_sites)))],
+            )
+        )
+        armies[build_site] = np.int32(10_000)
+
+    return game.GameState(
+        armies=jnp.asarray(armies),
+        ownership=jnp.asarray(ownership),
+        ownership_neutral=jnp.asarray(
+            passable & ~np.any(ownership, axis=0)
+        ),
+        generals=jnp.asarray(generals),
+        castles=jnp.asarray(castles),
+        mountains=jnp.asarray(mountains),
+        passable=jnp.asarray(passable),
+        general_positions=jnp.asarray(
+            generals_pair, dtype=jnp.int32
+        ),
+        grid_dims=jnp.asarray((height, width), dtype=jnp.int32),
+        time=jnp.int32(turn),
+        winner=jnp.int32(-1),
+        pool_idx=jnp.int32(0),
+    )
+
+
+def _randomized_competition_state_batch():
+    env = GeneralsEnv(mode="competition", pool_size=16)
+    pool, _ = env.reset(jax.random.PRNGKey(20260804))
+    pool = jax.device_get(pool)
+    assert not bool(np.any(pool.castles))
+
+    rng = np.random.default_rng(20260804)
+    states = []
+    for topology_index in range(16):
+        base = jax.tree.map(
+            lambda leaf: np.asarray(leaf[topology_index]), pool
+        )
+        states.extend(
+            _randomized_competition_state(
+                base,
+                rng,
+                variant,
+                _FUZZ_TURNS[
+                    (variant + topology_index) % len(_FUZZ_TURNS)
+                ],
+            )
+            for variant in range(_FUZZ_VARIANTS_PER_TOPOLOGY)
+        )
+    return jax.tree.map(lambda *leaves: jnp.stack(leaves), *states)
+
+
+def test_randomized_competition_differential_fuzz_matches_composed_engine():
+    """Compare 12,288 seeded legal joints on generated competition terrain."""
+    states = _randomized_competition_state_batch()
+    state_count = int(states.armies.shape[0])
+    assert state_count == 16 * _FUZZ_VARIANTS_PER_TOPOLOGY
+
+    dimensions, dimension_counts = np.unique(
+        np.asarray(states.grid_dims), axis=0, return_counts=True
+    )
+    np.testing.assert_array_equal(
+        dimensions,
+        np.asarray(tuple(itertools.product(range(18, 22), repeat=2))),
+    )
+    np.testing.assert_array_equal(
+        dimension_counts,
+        np.full((16,), _FUZZ_VARIANTS_PER_TOPOLOGY),
+    )
+    turns_by_topology = np.asarray(states.time).reshape(
+        16, _FUZZ_VARIANTS_PER_TOPOLOGY
+    )
+    expected_stratum_turns = np.sort(np.tile(_FUZZ_TURNS, 2))
+    for variant, stratum in enumerate(_FUZZ_STRATA):
+        np.testing.assert_array_equal(
+            np.sort(turns_by_topology[:, variant]),
+            expected_stratum_turns,
+            err_msg=f"turn coverage for fuzz stratum {stratum!r}",
+        )
+
+    general_positions = np.asarray(states.general_positions)
+    mountains = np.asarray(states.mountains)
+    castles = np.asarray(states.castles)
+    ownership = np.asarray(states.ownership)
+    armies = np.asarray(states.armies)
+    edge_general = np.zeros((state_count, 2), dtype=bool)
+    mountain_beside_general = np.zeros_like(edge_general)
+    castle_beside_general = np.zeros_like(edge_general)
+    adjacent_generals = np.zeros((state_count,), dtype=bool)
+    finish_source_counts = np.zeros(
+        (state_count, 2), dtype=np.int32
+    )
+    for state_index in range(state_count):
+        height, width = map(
+            int, np.asarray(states.grid_dims[state_index])
+        )
+        general_0, general_1 = map(
+            tuple, general_positions[state_index]
+        )
+        adjacent_generals[state_index] = (
+            abs(general_0[0] - general_1[0])
+            + abs(general_0[1] - general_1[1])
+            == 1
+        )
+        passable = np.asarray(states.passable[state_index])
+        for seat, general_site in enumerate((general_0, general_1)):
+            edge_general[state_index, seat] = (
+                general_site[0] in (0, height - 1)
+                or general_site[1] in (0, width - 1)
+            )
+            neighbors = _fuzz_neighbors(
+                general_site, passable, height, width
+            )
+            mountain_beside_general[state_index, seat] = any(
+                mountains[state_index, neighbor[0], neighbor[1]]
+                for neighbor in (
+                    (general_site[0] - 1, general_site[1]),
+                    (general_site[0] + 1, general_site[1]),
+                    (general_site[0], general_site[1] - 1),
+                    (general_site[0], general_site[1] + 1),
+                )
+                if (
+                    0 <= neighbor[0] < height
+                    and 0 <= neighbor[1] < width
+                )
+            )
+            castle_beside_general[state_index, seat] = any(
+                castles[state_index, neighbor[0], neighbor[1]]
+                for neighbor in neighbors
+            )
+            attacker = 1 - seat
+            finish_source_counts[state_index, attacker] = sum(
+                ownership[state_index, attacker, neighbor[0], neighbor[1]]
+                and armies[state_index, neighbor[0], neighbor[1]] >= 2
+                for neighbor in neighbors
+            )
+
+    assert int(np.count_nonzero(adjacent_generals)) >= 16
+    assert np.all(np.any(edge_general, axis=0))
+    assert np.all(np.any(mountain_beside_general, axis=0))
+    assert np.all(np.any(castle_beside_general, axis=0))
+    assert np.all(finish_source_counts >= 2)
+
+    @jax.jit
+    def sample_joint_actions(batch, keys):
+        def draw(actions, valid, key):
+            logits = jnp.where(valid, 0.0, -jnp.inf)
+            indices = jax.random.categorical(
+                key,
+                logits,
+                shape=(_FUZZ_UNIFORM_ACTIONS,),
+            )
+            return actions[indices], valid[indices]
+
+        def sample_one(state, key):
+            key_0, key_1, key_2, key_3 = jax.random.split(key, 4)
+            legal_0 = tactical.enumerate_legal_actions(state, 0)
+            legal_1 = tactical.enumerate_legal_actions(state, 1)
+            local_0 = tactical.enumerate_local_actions(state, 0)
+            local_1 = tactical.enumerate_local_actions(state, 1)
+            uniform_0, uniform_valid_0 = draw(
+                legal_0.actions, legal_0.legal, key_0
+            )
+            uniform_1, uniform_valid_1 = draw(
+                legal_1.actions, legal_1.legal, key_1
+            )
+            local_0_actions, local_valid_0 = draw(
+                local_0.actions, local_0.valid, key_2
+            )
+            local_1_actions, local_valid_1 = draw(
+                local_1.actions, local_1.valid, key_3
+            )
+            actions = jnp.concatenate(
+                [
+                    jnp.stack([uniform_0, uniform_1], axis=1),
+                    jnp.stack(
+                        [local_0_actions, local_1_actions], axis=1
+                    ),
+                ],
+                axis=0,
+            )
+            valid = jnp.concatenate(
+                [
+                    jnp.stack(
+                        [uniform_valid_0, uniform_valid_1], axis=1
+                    ),
+                    jnp.stack(
+                        [local_valid_0, local_valid_1], axis=1
+                    ),
+                ],
+                axis=0,
+            )
+            return actions, valid, jnp.stack(
+                [local_0.overflow, local_1.overflow]
+            )
+
+        return jax.vmap(sample_one)(batch, keys)
+
+    keys = jax.random.split(
+        jax.random.PRNGKey(0xD1FF), state_count
+    )
+    joint_actions, sampled_legal, local_overflow = (
+        sample_joint_actions(states, keys)
+    )
+    jax.block_until_ready(joint_actions)
+    assert not bool(jnp.any(local_overflow))
+    assert bool(jnp.all(sampled_legal))
+    assert joint_actions.shape == (
+        state_count,
+        _FUZZ_ACTIONS_PER_STATE,
+        2,
+        5,
+    )
+    action_kinds = np.asarray(joint_actions[..., 0])
+    assert set(np.unique(action_kinds)) == {
+        tactical.ENGINE_KIND_MOVE,
+        tactical.ENGINE_KIND_PASS,
+        tactical.ENGINE_KIND_BUILD,
+    }
+
+    perspectives = (
+        jnp.arange(_FUZZ_ACTIONS_PER_STATE)[None, :]
+        + jnp.arange(state_count)[:, None]
+    ) % 2
+
+    def compare_case(state, actions, perspective):
+        prediction = tactical.predict_joint_outcome(
+            state, actions, perspective
+        )
+        _, info = composed_engine(state, actions)
+        engine_outcome = jnp.where(
+            ~info.is_done,
+            jnp.int32(tactical.CONTINUE),
+            jnp.where(
+                info.winner < 0,
+                jnp.int32(tactical.DRAW),
+                jnp.where(
+                    info.winner == perspective,
+                    jnp.int32(tactical.WIN),
+                    jnp.int32(tactical.LOSS),
+                ),
+            ),
+        )
+        return (
+            prediction.winner,
+            prediction.is_done,
+            prediction.outcome,
+            prediction.touches,
+            prediction.captures,
+            info.winner,
+            info.is_done,
+            engine_outcome,
+        )
+
+    @jax.jit
+    def compare_all(batch, actions, actor_perspectives):
+        def compare_state(inputs):
+            state, state_actions, state_perspectives = inputs
+            return jax.vmap(
+                lambda joint, perspective: compare_case(
+                    state, joint, perspective
+                )
+            )(state_actions, state_perspectives)
+
+        return jax.lax.map(
+            compare_state, (batch, actions, actor_perspectives)
+        )
+
+    results = compare_all(states, joint_actions, perspectives)
+    jax.block_until_ready(results)
+    (
+        predicted_winner,
+        predicted_done,
+        predicted_outcome,
+        touches,
+        captures,
+        engine_winner,
+        engine_done,
+        engine_outcome,
+    ) = map(np.asarray, results)
+
+    checked = state_count * _FUZZ_ACTIONS_PER_STATE
+    assert checked == 12_288
+    np.testing.assert_array_equal(predicted_winner, engine_winner)
+    np.testing.assert_array_equal(predicted_done, engine_done)
+    np.testing.assert_array_equal(predicted_outcome, engine_outcome)
+
+    turns = np.broadcast_to(
+        np.asarray(states.time)[:, None], predicted_done.shape
+    )
+    assert np.any(np.all(touches, axis=-1) & (turns >= 800))
+    assert np.any(np.all(captures, axis=-1) & (turns < 800))
 
 
 def test_predictor_and_resolver_are_jittable():

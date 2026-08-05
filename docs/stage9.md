@@ -23,6 +23,11 @@ Stage 2 and are reused without reinterpretation:
 - the actor still consumes 31 ordered `float32` planes, 16 ordered `float32`
   scalars, and the existing move/build legality masks on the 21×21 canvas.
 
+There is no dedicated relative-reach or control plane. Relative reach/control
+remains implicit in paired `dist_own_general` and `dist_enemy_general` distance
+planes. The other relevant channels are visible threat-source and
+source-sampled proximity planes, not another distance/control field.
+
 Consequently Stage 9 learns this regime by changing which genuine
 continuations reach PPO, not by expanding the observation. Wire ABI 1, memory
 ABI 1, channel ABI 1, scalar ABI 1, action ABI 1, weight ABI 1, actor parameter
@@ -53,6 +58,12 @@ behavior. The required initial size is the smaller of the batch size and
 require the live environment to enable deathtouch and require its threshold to
 lie inside the configured window. The funnel snapshots exactly that required
 number even when the batch contains more eligible lanes.
+
+At the production batch size of 1,024, the target is 154 lanes. Reaching turn
+750 advances 768,000 discarded environment steps (`750 * 1,024`) in 15 reused
+50-turn chunks before snapshotting. The competition seed-funnel test covers
+all 16 ordered dimensions and asserts that physical state, both wire turns,
+and episode counters land exactly on turn 750.
 
 Pass-funnel lanes are explicitly checkpointed as a contiguous bootstrap
 prefix; they are not treated as learned-policy observations by Algorithm R.
@@ -89,6 +100,12 @@ occupied lifecycle slots is reported as a discarded attribution and retained
 in a cumulative `uint64` counter. Early transition-regime metrics can still
 contain pass-bootstrap continuations until `bootstrap_lanes_remaining` reaches
 zero; these fields make that warm-up population explicit.
+
+With the default `rollout_length=64`, an ongoing lane injected at turn 750
+reaches turn 814 at the final boundary and remains eligible for recapture. The
+bootstrap prefix can therefore retire around the first update. Resets,
+terminations, and natural candidates can change the exact count, so the
+bootstrap mixture diagnostics are the source of truth.
 
 Stage 9 retains the complete Stage 8 build-opportunity source in its curriculum
 metadata. The driver applies the turn-window mixture first, then asks the
@@ -207,6 +224,13 @@ first canonical rule action. A direct touch therefore wins a tie but cannot
 outrank a third-cell defense whose worst case continues the game instead of
 drawing. The resolver engages only when at least one locally known immediate
 finish exists and always returns an exact-legal canonical action.
+
+Post-800, a visible direct finish and the actor fallback often both have
+worst-case `CONTINUE`, because the opponent can spend its move chasing the
+source. The direct-finish tie-break deliberately overrides the fallback in
+that equal-score case. Resolver engagement and override rates can therefore be
+high; the held-out resolver-versus-policy-only gameplay gate measures whether
+this behavior helps.
 
 The independent one-tick predictor rewrites build actions to canonical passes
 before deathtouch evaluation, then mirrors exact move ordering and first/second
@@ -329,11 +353,30 @@ same domain. Across all 78,960 composed-engine pairs, the worst outcome from
 the bounded opponent candidates equals the exhaustive opponent worst outcome
 for every pass, move, or build actor fallback.
 
+Deterministic randomized differential fuzz adds 12,288 seeded comparisons:
+16 generated competition topologies × eight randomized live-state strata × 96
+exact-legal joints. Sampling is split evenly between uniform legal actions and
+local tactical candidates. Turn assignment rotates independently by topology,
+so every stratum slot covers all eight configured fuzz turns exactly twice
+rather than being bound to one phase. The corpus covers every ordered 18–21
+dimension,
+generals on board edges and adjacent to one another, generals beside mountains
+and built castles, and at least two simultaneous finishing sources per side.
+Predictor winner, terminal status, and perspective outcome have zero mismatches
+against the composed engine.
+
+Integration coverage also advances the default Stage 9 seed funnel on all 16
+competition dimensions and checks that physical state, both wire turns, and
+episode counters land exactly at turn 750. The evaluator hot path runs a
+randomly initialized actor on a real 18×21 competition state under partial
+fog, observes a resolver engagement through the real `known_mask`, and verifies
+that the emitted action is exact-legal.
+
 | Verification | Result |
 |---|---|
-| `make test-stage9` | pass; 282 tests in 190.96s (0:03:10) |
+| `make test-stage9` | pass; 286 tests in 221.96s (0:03:41) |
 | `.venv-cpu/bin/python scripts/stage9_smoke.py` | pass; frozen ABI, exact continuation, legal tactical defense, and engine parity |
-| `.venv-cpu/bin/python -m pytest -q tests` | pass; 726 tests in 546.44s (0:09:06) |
+| `.venv-cpu/bin/python -m pytest -q tests` | pass; 730 tests in 564.17s (0:09:24) |
 
 No trained Stage 9 checkpoint exists in this worktree, and the full held-out
 evaluation command above has not been run. There is therefore no claim yet
