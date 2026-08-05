@@ -41,7 +41,7 @@ import numpy as np  # noqa: E402
 
 # Load the training stack only after main has applied --platform.  Tests and
 # other scripts may call this idempotent helper before using the importable API.
-BM = BR = C = CU = F = K = L = N = OM = P = R = None
+BM = BR = C = CU = DM = DR = F = K = L = N = OM = P = R = None
 
 LOG_SCHEMA_VERSION = 1
 DEFAULT_SEED = 20260803
@@ -486,7 +486,7 @@ class PreservedPathIdentities:
 
 def load_training_stack() -> None:
     """Import Stage 6 modules once, after any platform override is installed."""
-    global BM, BR, C, CU, F, K, L, N, OM, P, R
+    global BM, BR, C, CU, DM, DR, F, K, L, N, OM, P, R
 
     if L is not None:
         return
@@ -497,6 +497,8 @@ def load_training_stack() -> None:
         collector,
         critic,
         curriculum,
+        deathtouch_metrics,
+        deathtouch_reservoir,
         features,
         learner,
         network,
@@ -508,6 +510,8 @@ def load_training_stack() -> None:
     BR = build_reservoir
     C = critic
     CU = curriculum
+    DM = deathtouch_metrics
+    DR = deathtouch_reservoir
     F = features
     K = checkpoint
     L = learner
@@ -830,6 +834,161 @@ def _seed_build_reservoir(session, build_config):
     )
 
 
+def _deathtouch_seed_policy(_params, inputs, _key):
+    """Preserve a genuine full game until the Stage 9 continuation window."""
+    return (
+        P.encode_action(
+            P.TYPE_PASS,
+            0,
+            inputs.build_mask.shape[0],
+            inputs.build_mask.shape[1],
+        ),
+        jax.numpy.float32(0.0),
+    )
+
+
+def _seed_deathtouch_reservoir(session, deathtouch_config):
+    """Roll discarded pass trajectories to the window and snapshot them.
+
+    A bounded scan chunk is reused so the default turn-750 seed does not
+    materialize one enormous rollout.  The final short chunk lands exactly on
+    ``window_start`` for custom configurations rather than skipping over it.
+    """
+    if not isinstance(
+        deathtouch_config, DR.DeathtouchCurriculumConfig
+    ):
+        raise TypeError(
+            "deathtouch_config must be a DeathtouchCurriculumConfig"
+        )
+    if session.env.deathtouch_turn is None:
+        raise ValueError("Stage 9 requires deathtouch to be enabled")
+    if not (
+        deathtouch_config.window_start
+        <= session.env.deathtouch_turn
+        <= deathtouch_config.window_end
+    ):
+        raise ValueError(
+            "Stage 9 window must contain the environment deathtouch turn"
+        )
+
+    opening_config = CU.config_from_curriculum_state(
+        session.curriculum_state
+    )
+    scheduled_runtime = CU.runtime_for_environment_steps(
+        opening_config, 0, session.config.gamma
+    )
+    runtime = CU.CurriculumRuntime(
+        opening_probability=jax.numpy.float32(0.0),
+        pbrs_scale=scheduled_runtime.pbrs_scale,
+        gamma=scheduled_runtime.gamma,
+    )
+    seed_key = jrandom.fold_in(
+        jrandom.PRNGKey(session.run_provenance.initial_seed),
+        0x44454144,
+    )
+    seed_state = R.initialize_from_pool(
+        session.pool,
+        seed_key,
+        num_envs=_batch_size(session),
+        curriculum_config=opening_config,
+        runtime=runtime,
+        full_horizon=session.env.truncation,
+    )
+    target_size = min(
+        _batch_size(session),
+        max(
+            deathtouch_config.seed_min_size,
+            math.ceil(
+                deathtouch_config.target_lane_fraction
+                * _batch_size(session)
+            ),
+        ),
+    )
+    if target_size > deathtouch_config.capacity:
+        raise ValueError(
+            "deathtouch reservoir capacity is smaller than the initial "
+            f"mixture requirement: need {target_size}, got "
+            f"{deathtouch_config.capacity}"
+        )
+
+    reservoir = DR.DeathtouchReservoir(snapshot=None, eligible_seen=0)
+    seed_steps: dict[int, Callable] = {}
+    while True:
+        eligible = np.asarray(
+            jax.device_get(
+                DR.eligibility_by_lane(seed_state, deathtouch_config)
+            ),
+            dtype=bool,
+        )
+        eligible_lanes = np.flatnonzero(eligible).astype(
+            np.int64, copy=False
+        )
+        if int(eligible_lanes.size) >= target_size:
+            # Retain exactly the bounded bootstrap requirement, rather than
+            # accidentally ingesting every eligible lane in a large batch.
+            seed_candidates = R.select_collector_lanes(
+                seed_state, eligible_lanes[:target_size]
+            )
+            reservoir = DR.update_from_state(
+                reservoir,
+                seed_candidates,
+                session.pool,
+                session.env,
+                deathtouch_config,
+                seed=session.run_provenance.initial_seed,
+                update_step=0,
+            )
+            if reservoir.size >= target_size:
+                if reservoir.size != target_size:
+                    raise RuntimeError(
+                        "Stage 9 pass funnel captured more than its bounded "
+                        "bootstrap target"
+                    )
+                return DR.DeathtouchReservoir(
+                    snapshot=reservoir.snapshot,
+                    eligible_seen=0,
+                    injected_lanes=reservoir.injected_lanes,
+                    discarded_attributions=(
+                        reservoir.discarded_attributions
+                    ),
+                    bootstrap_lanes=reservoir.size,
+                )
+
+        turns = np.asarray(
+            jax.device_get(seed_state.game_state.time), dtype=np.int64
+        )
+        minimum_turn = int(np.min(turns))
+        maximum_turn = int(np.max(turns))
+        if maximum_turn > deathtouch_config.window_end:
+            raise RuntimeError(
+                "Stage 9 pass funnel crossed the continuation window "
+                f"without seeding {target_size} lanes"
+            )
+        remaining = max(deathtouch_config.window_start - minimum_turn, 1)
+        step_count = min(deathtouch_config.seed_chunk_steps, remaining)
+        if step_count not in seed_steps:
+            seed_steps[step_count] = R.make_rollout_chunk(
+                session.env,
+                step_count,
+                policy_apply=_deathtouch_seed_policy,
+                critic_apply=_build_seed_critic,
+                truncation_bootstrap_capacity=(
+                    session.config.truncation_bootstrap_capacity
+                ),
+                curriculum_config=opening_config,
+            )
+        seed_chunk = seed_steps[step_count](
+            None,
+            None,
+            seed_state,
+            session.pool,
+            runtime,
+        )
+        jax.block_until_ready(seed_chunk)
+        seed_state = seed_chunk.final_state
+        del seed_chunk
+
+
 def initialize_session(
     *,
     seed: int,
@@ -870,6 +1029,7 @@ def initialize_session(
             curriculum_state = DEFAULT_CURRICULUM_FACTORY()
     curriculum_config = CU.config_from_curriculum_state(curriculum_state)
     build_config = BR.config_from_curriculum_state(curriculum_state)
+    deathtouch_config = DR.config_from_curriculum_state(curriculum_state)
     runtime = CU.runtime_for_environment_steps(
         curriculum_config, 0, config.gamma
     )
@@ -897,11 +1057,23 @@ def initialize_session(
             if build_config is None
             else BR.BuildReservoir(snapshot=None, eligible_seen=0)
         ),
+        deathtouch_reservoir=(
+            None
+            if deathtouch_config is None
+            else DR.DeathtouchReservoir(snapshot=None, eligible_seen=0)
+        ),
     )
     if build_config is not None:
         session = dataclasses.replace(
             session,
             build_reservoir=_seed_build_reservoir(session, build_config),
+        )
+    if deathtouch_config is not None:
+        session = dataclasses.replace(
+            session,
+            deathtouch_reservoir=_seed_deathtouch_reservoir(
+                session, deathtouch_config
+            ),
         )
     jax.block_until_ready((pool, learner_state, collector_state))
     return session
@@ -929,6 +1101,7 @@ def checkpoint_session(
         session.curriculum_state,
         session.opponent_archive_metadata,
         build_reservoir=session.build_reservoir,
+        deathtouch_reservoir=session.deathtouch_reservoir,
         replacement_guard=replacement_guard,
     )
 
@@ -1002,6 +1175,9 @@ def run_update(
     build_config = BR.config_from_curriculum_state(
         session.curriculum_state
     )
+    deathtouch_config = DR.config_from_curriculum_state(
+        session.curriculum_state
+    )
     runtime = CU.runtime_for_environment_steps(
         curriculum_config,
         _environment_steps(session),
@@ -1011,12 +1187,40 @@ def run_update(
     collect_start = time.perf_counter()
     collector_state = session.collector_state
     build_reservoir = session.build_reservoir
+    deathtouch_reservoir = session.deathtouch_reservoir
     mixture_metrics = None
+    deathtouch_mixture_metrics = None
     completed_update = _update_step(session)
+    if deathtouch_config is not None:
+        if type(deathtouch_reservoir) is not DR.DeathtouchReservoir:
+            raise ValueError(
+                "Stage 9 session is missing its deathtouch reservoir"
+            )
+        (
+            collector_state,
+            deathtouch_reservoir,
+            deathtouch_mixture_metrics,
+        ) = DR.mix_into_state(
+            deathtouch_reservoir,
+            collector_state,
+            session.pool,
+            session.env,
+            deathtouch_config,
+            seed=session.run_provenance.initial_seed,
+            update_step=completed_update,
+        )
     if build_config is not None:
-        if not isinstance(build_reservoir, BR.BuildReservoir):
+        if type(build_reservoir) is not BR.BuildReservoir:
             raise ValueError(
                 "Stage 8 session is missing its build opportunity reservoir"
+            )
+        build_mix_kwargs = {
+            "seed": session.run_provenance.initial_seed,
+            "update_step": completed_update,
+        }
+        if deathtouch_config is not None:
+            build_mix_kwargs["protected_lanes"] = DR.eligibility_by_lane(
+                collector_state, deathtouch_config
             )
         (
             collector_state,
@@ -1028,8 +1232,7 @@ def run_update(
             session.pool,
             session.env,
             build_config,
-            seed=session.run_provenance.initial_seed,
-            update_step=completed_update,
+            **build_mix_kwargs,
         )
     chunk = executables.collect(
         session.learner_state.actor_params,
@@ -1046,6 +1249,16 @@ def run_update(
             session.pool,
             session.env,
             build_config,
+            seed=session.run_provenance.initial_seed,
+            update_step=completed_update,
+        )
+    if deathtouch_config is not None:
+        deathtouch_reservoir = DR.update_from_state(
+            deathtouch_reservoir,
+            chunk.final_state,
+            session.pool,
+            session.env,
+            deathtouch_config,
             seed=session.run_provenance.initial_seed,
             update_step=completed_update,
         )
@@ -1066,6 +1279,7 @@ def run_update(
         learner_state=learner_state,
         collector_state=chunk.final_state,
         build_reservoir=build_reservoir,
+        deathtouch_reservoir=deathtouch_reservoir,
     )
     metrics = {
         "environment_steps_this_update": environment_steps,
@@ -1089,6 +1303,13 @@ def run_update(
                 chunk,
                 learner_diagnostics=diagnostics,
                 mixture_metrics=mixture_metrics,
+            )
+        if deathtouch_config is not None:
+            metrics["deathtouch"] = DM.summarize_deathtouch_rollout(
+                chunk,
+                mixture_metrics=deathtouch_mixture_metrics,
+                window_start=deathtouch_config.window_start,
+                window_end=deathtouch_config.window_end,
             )
     return UpdateResult(
         session=next_session,

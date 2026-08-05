@@ -208,8 +208,25 @@ def config_from_curriculum_state(value) -> OpeningCurriculumConfig | None:
             raise TypeError(
                 "Stage 8 build metadata must be an object"
             )
+    elif stage == 9:
+        expected = {
+            "version",
+            "stage",
+            "enabled",
+            "config",
+            "build",
+            "deathtouch",
+        }
+        if type(value.get("build")) is not dict:
+            raise TypeError("Stage 9 build metadata must be an object")
+        if type(value.get("deathtouch")) is not dict:
+            raise TypeError(
+                "Stage 9 deathtouch metadata must be an object"
+            )
     else:
-        raise ValueError("enabled opening curriculum must have stage 7 or 8")
+        raise ValueError(
+            "enabled opening curriculum must have stage 7, 8, or 9"
+        )
     actual = set(value)
     if actual != expected:
         raise ValueError(

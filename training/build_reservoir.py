@@ -198,10 +198,14 @@ def config_from_curriculum_state(value) -> BuildOpportunityConfig | None:
     if stage in (6, 7):
         CU.config_from_curriculum_state(value)
         return None
-    if stage != 8:
-        raise ValueError(f"build curriculum stage must be 6, 7, or 8; got {stage}")
+    if stage not in (8, 9):
+        raise ValueError(
+            f"build curriculum stage must be 6, 7, 8, or 9; got {stage}"
+        )
 
     expected = {"version", "stage", "enabled", "config", "build"}
+    if stage == 9:
+        expected.add("deathtouch")
     actual = set(value)
     if actual != expected:
         raise ValueError(
@@ -215,7 +219,9 @@ def config_from_curriculum_state(value) -> BuildOpportunityConfig | None:
             f"got {value['version']!r}, expected {CU.CURRICULUM_VERSION}"
         )
     if type(value["enabled"]) is not bool or not value["enabled"]:
-        raise ValueError("Stage 8 curriculum_state.enabled must be true")
+        raise ValueError(
+            f"Stage {stage} curriculum_state.enabled must be true"
+        )
     CU.OpeningCurriculumConfig.from_dict(value["config"])
 
     build = value["build"]
@@ -417,7 +423,10 @@ def _validated_reservoir_state(
     pool: GameState,
     env: GeneralsEnv,
 ) -> R.CollectorState | None:
-    if not isinstance(reservoir, BuildReservoir):
+    # Exact identity is intentional: Stage 9's deathtouch reservoir has the
+    # same core fields, but the two streams have different eligibility and
+    # replacement invariants and must never be accepted interchangeably.
+    if type(reservoir) is not BuildReservoir:
         raise TypeError("reservoir must be a BuildReservoir")
     if not isinstance(config, BuildOpportunityConfig):
         raise TypeError("config must be a BuildOpportunityConfig")
@@ -558,6 +567,7 @@ def mix_into_state(
     *,
     seed: int,
     update_step: int,
+    protected_lanes: jnp.ndarray | np.ndarray | None = None,
 ) -> tuple[R.CollectorState, BuildReservoir, dict[str, int | float]]:
     """Inject only the shortfall to the configured eligible-lane target.
 
@@ -573,13 +583,24 @@ def mix_into_state(
     natural_mask = np.asarray(
         jax.device_get(_qualifying_lanes(state, env, config)), dtype=bool
     )
+    if protected_lanes is None:
+        protected = np.zeros((batch_size,), dtype=bool)
+    else:
+        protected = np.asarray(
+            jax.device_get(protected_lanes), dtype=bool
+        )
+        if protected.shape != (batch_size,):
+            raise ValueError(
+                "protected_lanes must have shape "
+                f"({batch_size},), got {protected.shape}"
+            )
     natural_count = int(np.count_nonzero(natural_mask))
     target_count = min(
         batch_size,
         int(math.ceil(config.target_lane_fraction * batch_size)),
     )
     shortfall = max(target_count - natural_count, 0)
-    ineligible_targets = np.flatnonzero(~natural_mask).astype(
+    ineligible_targets = np.flatnonzero(~natural_mask & ~protected).astype(
         np.int64, copy=False
     )
     actual = min(shortfall, reservoir.size, int(ineligible_targets.size))
@@ -658,4 +679,9 @@ def mix_into_state(
             updated_reservoir.discarded_attributions
         ),
     }
+    if protected_lanes is not None:
+        metrics["protected_lanes"] = int(np.count_nonzero(protected))
+        metrics["available_injection_targets"] = int(
+            ineligible_targets.size
+        )
     return mixed_state, updated_reservoir, metrics

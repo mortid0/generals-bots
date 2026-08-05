@@ -1,4 +1,4 @@
-"""Portable, fail-closed learner checkpoints through Stage 8.
+"""Portable, fail-closed learner checkpoints through Stage 9.
 
 One checkpoint is one atomically replaced ZIP file.  The outer container owns
 the learner, optimizer, reset-pool, configuration, run provenance, curriculum, and opponent
@@ -10,6 +10,7 @@ loading passes it through that module before the mandatory pool/rules-bound
 The format deliberately uses no pickle.  Every numeric leaf has a fixed name,
 dtype, shape, byte count, and SHA-256 digest.  The JSON manifest is itself
 checksummed, rejects non-finite numbers, and has exact-key schemas throughout.
+Writes use format 3; the exact format-2 Stage 6--8 schema remains readable.
 """
 from __future__ import annotations
 
@@ -37,21 +38,25 @@ from training import collector_persistence as CP
 from training import critic as C
 from training import critic_features as CF
 from training import curriculum as CU
+from training import deathtouch_reservoir as DR
 from training import features as F
 from training import learner as L
 from training import memory as M
 from training import network as N
 from training import policy as P
+from training import tactical_version as TV
 from training import wire as W
 
 
 FORMAT_NAME = "generals-bots.learner-checkpoint"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
+LEGACY_FORMAT_VERSION = 2
 RUN_PROVENANCE_VERSION = 1
 _MANIFEST_MEMBER = "manifest.json"
 _MANIFEST_DIGEST_MEMBER = "manifest.sha256"
 _COLLECTOR_MEMBER = "collector.snapshot"
 _BUILD_RESERVOIR_MEMBER = "build_reservoir.snapshot"
+_DEATHTOUCH_RESERVOIR_MEMBER = "deathtouch_reservoir.snapshot"
 _MAX_ARRAY_DIMENSION = (1 << 31) - 1
 _MAX_LEAF_NBYTES = (1 << 63) - 1
 _FINITE_LEARNER_TREE_PREFIXES = (
@@ -167,6 +172,7 @@ class CheckpointBundle:
     curriculum_state: Any
     opponent_archive_metadata: Any
     build_reservoir: BR.BuildReservoir | None = None
+    deathtouch_reservoir: DR.DeathtouchReservoir | None = None
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -288,6 +294,36 @@ def _versions() -> dict[str, int]:
         "actor_channel_abi_version": F.CHANNEL_ABI_VERSION,
         "actor_scalar_abi_version": F.SCALAR_ABI_VERSION,
         "action_abi_version": P.ACTION_ABI_VERSION,
+        "tactical_version": TV.TACTICAL_VERSION,
+        "actor_weight_abi_version": N.WEIGHT_ABI_VERSION,
+        "actor_initialization_version": N.INITIALIZATION_VERSION,
+        "critic_input_abi_version": CF.CRITIC_INPUT_ABI_VERSION,
+        "critic_model_version": C.CRITIC_MODEL_VERSION,
+        "critic_initialization_version": C.CRITIC_INITIALIZATION_VERSION,
+        "curriculum_version": CU.CURRICULUM_VERSION,
+        "build_curriculum_version": BR.BUILD_CURRICULUM_VERSION,
+        "build_reservoir_version": BR.BUILD_RESERVOIR_VERSION,
+        "deathtouch_curriculum_version": DR.DEATHTOUCH_CURRICULUM_VERSION,
+        "deathtouch_reservoir_version": DR.DEATHTOUCH_RESERVOIR_VERSION,
+        "build_tracker_version": BT.BUILD_TRACKER_VERSION,
+        "collector_state_version": R.COLLECTOR_STATE_VERSION,
+        "collector_snapshot_version": R.SNAPSHOT_VERSION,
+        "collector_persistence_format_version": CP.FORMAT_VERSION,
+        "learner_state_version": L.LEARNER_STATE_VERSION,
+        "optimizer_state_version": L.OPTIMIZER_STATE_VERSION,
+        "ppo_objective_version": L.PPO_OBJECTIVE_VERSION,
+        "mixed_precision_policy_version": L.MIXED_PRECISION_POLICY_VERSION,
+    }
+
+
+def _legacy_v2_versions() -> dict[str, int]:
+    """Return the exact version schema written by format-v2 checkpoints."""
+    return {
+        "wire_abi_version": W.WIRE_ABI_VERSION,
+        "memory_abi_version": M.MEMORY_ABI_VERSION,
+        "actor_channel_abi_version": F.CHANNEL_ABI_VERSION,
+        "actor_scalar_abi_version": F.SCALAR_ABI_VERSION,
+        "action_abi_version": P.ACTION_ABI_VERSION,
         "actor_weight_abi_version": N.WEIGHT_ABI_VERSION,
         "actor_initialization_version": N.INITIALIZATION_VERSION,
         "critic_input_abi_version": CF.CRITIC_INPUT_ABI_VERSION,
@@ -307,8 +343,7 @@ def _versions() -> dict[str, int]:
     }
 
 
-def _validate_versions(value: Any) -> None:
-    expected = _versions()
+def _validate_versions(value: Any, expected: dict[str, int]) -> None:
     versions = _require_exact_keys(value, expected, "versions")
     for name, expected_value in expected.items():
         actual = _require_int(versions[name], f"version {name}")
@@ -830,6 +865,25 @@ def _build_reservoir_descriptor(
     }
 
 
+def _deathtouch_reservoir_descriptor(
+    reservoir: DR.DeathtouchReservoir,
+    *,
+    nbytes: int = 0,
+    sha256: str | None = None,
+) -> dict[str, Any]:
+    has_snapshot = reservoir.snapshot is not None
+    return {
+        "version": DR.DEATHTOUCH_RESERVOIR_VERSION,
+        "eligible_seen": reservoir.eligible_seen,
+        "bootstrap_lanes": reservoir.bootstrap_lanes,
+        "injected_lanes": reservoir.injected_lanes,
+        "discarded_attributions": reservoir.discarded_attributions,
+        "member": _DEATHTOUCH_RESERVOIR_MEMBER if has_snapshot else None,
+        "nbytes": nbytes,
+        "sha256": sha256,
+    }
+
+
 def save_checkpoint(
     path: str | os.PathLike,
     learner_state: L.LearnerState,
@@ -842,6 +896,7 @@ def save_checkpoint(
     opponent_archive_metadata: Any,
     *,
     build_reservoir: BR.BuildReservoir | None = None,
+    deathtouch_reservoir: DR.DeathtouchReservoir | None = None,
     replacement_guard: Callable[[Path], ContextManager[Any]] | None = None,
 ) -> None:
     """Atomically save a complete update-boundary continuation."""
@@ -859,6 +914,7 @@ def save_checkpoint(
     )
     CU.config_from_curriculum_state(curriculum_metadata)
     build_config = BR.config_from_curriculum_state(curriculum_metadata)
+    deathtouch_config = DR.config_from_curriculum_state(curriculum_metadata)
     archive_metadata = _validate_json_metadata(
         opponent_archive_metadata, "opponent_archive_metadata"
     )
@@ -871,14 +927,29 @@ def save_checkpoint(
     if build_config is None:
         if build_reservoir is not None:
             raise ValueError(
-                "a build reservoir requires Stage 8 curriculum metadata"
+                "a build reservoir requires Stage 8 or Stage 9 "
+                "curriculum metadata"
             )
     else:
-        if not isinstance(build_reservoir, BR.BuildReservoir):
+        if type(build_reservoir) is not BR.BuildReservoir:
             raise TypeError(
-                "Stage 8 checkpoints require a BuildReservoir"
+                f"Stage {curriculum_metadata['stage']} checkpoints require "
+                "a BuildReservoir"
             )
         BR.validate_reservoir(build_reservoir, build_config, pool, env)
+    if deathtouch_config is None:
+        if deathtouch_reservoir is not None:
+            raise ValueError(
+                "a deathtouch reservoir requires Stage 9 curriculum metadata"
+            )
+    else:
+        if type(deathtouch_reservoir) is not DR.DeathtouchReservoir:
+            raise TypeError(
+                "Stage 9 checkpoints require a DeathtouchReservoir"
+            )
+        DR.validate_reservoir(
+            deathtouch_reservoir, deathtouch_config, pool, env
+        )
 
     destination = Path(path)
     if destination.name in ("", ".", ".."):
@@ -887,6 +958,7 @@ def save_checkpoint(
     temporary: Path | None = None
     sidecar: Path | None = None
     reservoir_sidecar: Path | None = None
+    deathtouch_reservoir_sidecar: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             prefix=f".{destination.name}.collector.",
@@ -913,6 +985,28 @@ def save_checkpoint(
                 reservoir_sidecar
             )
 
+        deathtouch_reservoir_nbytes = 0
+        deathtouch_reservoir_sha256: str | None = None
+        if (
+            deathtouch_reservoir is not None
+            and deathtouch_reservoir.snapshot is not None
+        ):
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{destination.name}.deathtouch-reservoir.",
+                suffix=".snapshot",
+                dir=destination.parent,
+                delete=False,
+            ) as handle:
+                deathtouch_reservoir_sidecar = Path(handle.name)
+            CP.save_snapshot(
+                deathtouch_reservoir_sidecar,
+                deathtouch_reservoir.snapshot,
+            )
+            (
+                deathtouch_reservoir_nbytes,
+                deathtouch_reservoir_sha256,
+            ) = _file_nbytes_and_sha256(deathtouch_reservoir_sidecar)
+
         manifest = {
             "format": FORMAT_NAME,
             "format_version": FORMAT_VERSION,
@@ -930,6 +1024,15 @@ def save_checkpoint(
                     build_reservoir,
                     nbytes=reservoir_nbytes,
                     sha256=reservoir_sha256,
+                )
+            ),
+            "deathtouch_reservoir": (
+                None
+                if deathtouch_reservoir is None
+                else _deathtouch_reservoir_descriptor(
+                    deathtouch_reservoir,
+                    nbytes=deathtouch_reservoir_nbytes,
+                    sha256=deathtouch_reservoir_sha256,
                 )
             ),
             "leaves": entries,
@@ -958,6 +1061,12 @@ def save_checkpoint(
                     arcname=_BUILD_RESERVOIR_MEMBER,
                     compress_type=zipfile.ZIP_STORED,
                 )
+            if deathtouch_reservoir_sidecar is not None:
+                archive.write(
+                    deathtouch_reservoir_sidecar,
+                    arcname=_DEATHTOUCH_RESERVOIR_MEMBER,
+                    compress_type=zipfile.ZIP_STORED,
+                )
             for member, payload in payloads:
                 archive.writestr(member, payload)
         _fsync(temporary)
@@ -971,7 +1080,12 @@ def save_checkpoint(
             temporary = None
         _fsync(destination.parent)
     finally:
-        for artifact in (temporary, sidecar, reservoir_sidecar):
+        for artifact in (
+            temporary,
+            sidecar,
+            reservoir_sidecar,
+            deathtouch_reservoir_sidecar,
+        ):
             if artifact is not None:
                 try:
                     artifact.unlink()
@@ -1013,7 +1127,16 @@ def _read_manifest(archive: zipfile.ZipFile) -> tuple[dict, list[str]]:
     return manifest, names
 
 
-def _validate_manifest(manifest: Any) -> None:
+def _validate_manifest(manifest: Any) -> int:
+    if type(manifest) is not dict:
+        raise CheckpointFormatError("checkpoint manifest must be an object")
+    format_version = _require_int(
+        manifest.get("format_version"), "format version"
+    )
+    if format_version not in (LEGACY_FORMAT_VERSION, FORMAT_VERSION):
+        raise CheckpointFormatError(
+            f"unsupported checkpoint format version {format_version}"
+        )
     root_fields = (
         "format",
         "format_version",
@@ -1027,19 +1150,19 @@ def _validate_manifest(manifest: Any) -> None:
         "build_reservoir",
         "leaves",
     )
+    if format_version == FORMAT_VERSION:
+        root_fields += ("deathtouch_reservoir",)
     _require_exact_keys(manifest, root_fields, "manifest")
     if manifest["format"] != FORMAT_NAME:
         raise CheckpointFormatError(
             f"unknown checkpoint format {manifest['format']!r}"
         )
-    format_version = _require_int(
-        manifest["format_version"], "format version"
+    expected_versions = (
+        _versions()
+        if format_version == FORMAT_VERSION
+        else _legacy_v2_versions()
     )
-    if format_version != FORMAT_VERSION:
-        raise CheckpointFormatError(
-            f"unsupported checkpoint format version {format_version}"
-        )
-    _validate_versions(manifest["versions"])
+    _validate_versions(manifest["versions"], expected_versions)
     _load_run_provenance(manifest["run_provenance"])
     try:
         _validate_json_metadata(manifest["config"], "checkpoint config")
@@ -1050,13 +1173,46 @@ def _validate_manifest(manifest: Any) -> None:
         build_config = BR.config_from_curriculum_state(
             manifest["curriculum_state"]
         )
+        if (
+            format_version == LEGACY_FORMAT_VERSION
+            and manifest["curriculum_state"].get("stage") == 9
+        ):
+            raise ValueError(
+                "checkpoint format 2 cannot contain Stage 9 curriculum metadata"
+            )
+        deathtouch_config = (
+            DR.config_from_curriculum_state(manifest["curriculum_state"])
+            if format_version == FORMAT_VERSION
+            else None
+        )
+        deathtouch_descriptor = (
+            manifest["deathtouch_reservoir"]
+            if format_version == FORMAT_VERSION
+            else None
+        )
         if build_config is None and manifest["build_reservoir"] is not None:
             raise ValueError(
-                "checkpoint build reservoir requires Stage 8 curriculum metadata"
+                "checkpoint build reservoir requires Stage 8 or Stage 9 "
+                "curriculum metadata"
             )
         if build_config is not None and manifest["build_reservoir"] is None:
             raise ValueError(
-                "Stage 8 checkpoint is missing its build reservoir"
+                "Stage 8 or Stage 9 checkpoint is missing its build reservoir"
+            )
+        if (
+            deathtouch_config is None
+            and deathtouch_descriptor is not None
+        ):
+            raise ValueError(
+                "checkpoint deathtouch reservoir requires Stage 9 "
+                "curriculum metadata"
+            )
+        if (
+            deathtouch_config is not None
+            and deathtouch_descriptor is None
+        ):
+            raise ValueError(
+                "Stage 9 checkpoint is missing its deathtouch reservoir"
             )
         _validate_json_metadata(
             manifest["opponent_archive_metadata"],
@@ -1064,6 +1220,7 @@ def _validate_manifest(manifest: Any) -> None:
         )
     except (TypeError, ValueError) as error:
         raise CheckpointFormatError(str(error)) from error
+    return format_version
 
 
 def _validate_collector_member(
@@ -1201,6 +1358,128 @@ def _validate_build_reservoir_member(
     return (
         payload,
         eligible_seen,
+        injected_lanes,
+        discarded_attributions,
+    )
+
+
+def _validate_deathtouch_reservoir_member(
+    archive: zipfile.ZipFile,
+    value: Any,
+) -> tuple[bytes | None, int, int, int, int]:
+    descriptor = _require_exact_keys(
+        value,
+        (
+            "version",
+            "eligible_seen",
+            "bootstrap_lanes",
+            "injected_lanes",
+            "discarded_attributions",
+            "member",
+            "nbytes",
+            "sha256",
+        ),
+        "deathtouch reservoir descriptor",
+    )
+    version = _require_int(
+        descriptor["version"], "deathtouch reservoir version"
+    )
+    if version != DR.DEATHTOUCH_RESERVOIR_VERSION:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir version mismatch: "
+            f"got {version}, expected {DR.DEATHTOUCH_RESERVOIR_VERSION}"
+        )
+    eligible_seen = _require_int(
+        descriptor["eligible_seen"],
+        "deathtouch reservoir eligible_seen",
+    )
+    bootstrap_lanes = _require_int(
+        descriptor["bootstrap_lanes"],
+        "deathtouch reservoir bootstrap_lanes",
+    )
+    injected_lanes = _require_int(
+        descriptor["injected_lanes"],
+        "deathtouch reservoir injected_lanes",
+    )
+    discarded_attributions = _require_int(
+        descriptor["discarded_attributions"],
+        "deathtouch reservoir discarded_attributions",
+    )
+    for name, counter in (
+        ("eligible_seen", eligible_seen),
+        ("bootstrap_lanes", bootstrap_lanes),
+        ("injected_lanes", injected_lanes),
+        ("discarded_attributions", discarded_attributions),
+    ):
+        if not 0 <= counter < (1 << 64):
+            raise CheckpointFormatError(
+                f"checkpoint deathtouch reservoir {name} must be a uint64"
+            )
+
+    member = descriptor["member"]
+    nbytes = _require_int(
+        descriptor["nbytes"], "deathtouch reservoir byte count"
+    )
+    digest = descriptor["sha256"]
+    if member is None:
+        if (
+            nbytes != 0
+            or digest is not None
+            or eligible_seen != 0
+            or bootstrap_lanes != 0
+            or injected_lanes != 0
+            or discarded_attributions != 0
+        ):
+            raise CheckpointFormatError(
+                "checkpoint empty deathtouch reservoir descriptor is invalid"
+            )
+        return (
+            None,
+            eligible_seen,
+            bootstrap_lanes,
+            injected_lanes,
+            discarded_attributions,
+        )
+    if member != _DEATHTOUCH_RESERVOIR_MEMBER:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir member name is invalid"
+        )
+    if nbytes < 0:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir byte count is negative"
+        )
+    if type(digest) is not str or len(digest) != 64:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir checksum is invalid"
+        )
+    try:
+        int(digest, 16)
+        info = archive.getinfo(_DEATHTOUCH_RESERVOIR_MEMBER)
+    except ValueError as error:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir checksum is invalid"
+        ) from error
+    except KeyError as error:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir member is missing"
+        ) from error
+    if info.compress_type != zipfile.ZIP_STORED:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir member must be stored"
+        )
+    if info.file_size != nbytes:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir byte count mismatch"
+        )
+    payload = archive.read(_DEATHTOUCH_RESERVOIR_MEMBER)
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise CheckpointFormatError(
+            "checkpoint deathtouch reservoir checksum mismatch"
+        )
+    return (
+        payload,
+        eligible_seen,
+        bootstrap_lanes,
         injected_lanes,
         discarded_attributions,
     )
@@ -1606,7 +1885,7 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
     try:
         with zipfile.ZipFile(Path(path), mode="r") as archive:
             manifest, archive_names = _read_manifest(archive)
-            _validate_manifest(manifest)
+            format_version = _validate_manifest(manifest)
             collector_payload = _validate_collector_member(
                 archive, manifest["collector"]
             )
@@ -1626,11 +1905,36 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
                     injected_lanes,
                     discarded_attributions,
                 )
+            deathtouch_payload: bytes | None = None
+            deathtouch_counters: tuple[int, int, int, int] | None = None
+            deathtouch_descriptor = (
+                manifest["deathtouch_reservoir"]
+                if format_version == FORMAT_VERSION
+                else None
+            )
+            if deathtouch_descriptor is not None:
+                (
+                    deathtouch_payload,
+                    eligible_seen,
+                    bootstrap_lanes,
+                    injected_lanes,
+                    discarded_attributions,
+                ) = _validate_deathtouch_reservoir_member(
+                    archive, deathtouch_descriptor
+                )
+                deathtouch_counters = (
+                    eligible_seen,
+                    bootstrap_lanes,
+                    injected_lanes,
+                    discarded_attributions,
+                )
             learner_state, pool, expected_members = _decode_leaves(
                 archive, manifest["leaves"]
             )
             if build_payload is not None:
                 expected_members.add(_BUILD_RESERVOIR_MEMBER)
+            if deathtouch_payload is not None:
+                expected_members.add(_DEATHTOUCH_RESERVOIR_MEMBER)
             if set(archive_names) != expected_members:
                 actual_members = set(archive_names)
                 raise CheckpointFormatError(
@@ -1666,6 +1970,8 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
                 injected_lanes=build_counters[1],
                 discarded_attributions=build_counters[2],
             )
+            if type(build_reservoir) is not BR.BuildReservoir:
+                raise TypeError("loaded build reservoir has the wrong type")
             build_config = BR.config_from_curriculum_state(
                 manifest["curriculum_state"]
             )
@@ -1681,6 +1987,43 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
                 "checkpoint build reservoir validation failed: "
                 f"{error}"
             ) from error
+    deathtouch_reservoir = None
+    if deathtouch_counters is not None:
+        deathtouch_snapshot = (
+            None
+            if deathtouch_payload is None
+            else _load_collector_snapshot(
+                deathtouch_payload, context="deathtouch reservoir"
+            )
+        )
+        try:
+            deathtouch_reservoir = DR.DeathtouchReservoir(
+                snapshot=deathtouch_snapshot,
+                eligible_seen=deathtouch_counters[0],
+                bootstrap_lanes=deathtouch_counters[1],
+                injected_lanes=deathtouch_counters[2],
+                discarded_attributions=deathtouch_counters[3],
+            )
+            if type(deathtouch_reservoir) is not DR.DeathtouchReservoir:
+                raise TypeError("loaded deathtouch reservoir has the wrong type")
+            deathtouch_config = DR.config_from_curriculum_state(
+                manifest["curriculum_state"]
+            )
+            if deathtouch_config is None:
+                raise ValueError(
+                    "deathtouch reservoir requires Stage 9 curriculum metadata"
+                )
+            DR.validate_reservoir(
+                deathtouch_reservoir,
+                deathtouch_config,
+                pool,
+                env,
+            )
+        except (TypeError, ValueError) as error:
+            raise CheckpointFormatError(
+                "checkpoint deathtouch reservoir validation failed: "
+                f"{error}"
+            ) from error
     return CheckpointBundle(
         learner_state=learner_state,
         collector_state=collector_state,
@@ -1691,4 +2034,5 @@ def load_checkpoint(path: str | os.PathLike) -> CheckpointBundle:
         curriculum_state=manifest["curriculum_state"],
         opponent_archive_metadata=manifest["opponent_archive_metadata"],
         build_reservoir=build_reservoir,
+        deathtouch_reservoir=deathtouch_reservoir,
     )

@@ -31,7 +31,7 @@ exported.
 | 6 | PPO learner/checkpoints | 5 | complete; recorded 2026-08-03 |
 | 7 | Opening curriculum/PBRS | 6 | in progress; implementation/CPU gates pass, gameplay gates pending |
 | 8 | Build-opportunity curriculum | 6 | in progress; implementation/performance gates pass, gameplay gates pending |
-| 9 | Deathtouch curriculum/tactics | 6 | not started |
+| 9 | Deathtouch curriculum/tactics | 6 | in progress; implementation gates pass, gameplay gate pending |
 | 10 | Opponent population/promotion | 6–9 | not started |
 | 11 | Export and C++ target | 1–3, 9 | not started |
 | 12 | Held-out evaluation/submission | 10–11 | not started |
@@ -1199,6 +1199,70 @@ mutual-touch draw into survival. The layer must account for:
 - Zero mismatches against the engine on the exhaustive/local generated suite.
 - The trained policy plus resolver substantially outperforms the policy-only
   ablation on held-out 750–900 continuations.
+
+### Implementation record (2026-08-04)
+
+The hardened Stage 9 implementation is documented in `docs/stage9.md`. The
+learned-policy side reuses the Stage 2 countdown, active flag, discovered
+general, touch-source, and geodesic planes without changing wire, memory,
+channel, scalar, action, weight, actor-shape, critic, or PPO ABIs. A
+deterministic, full-lane Algorithm-R reservoir now captures genuine full-game
+continuations at inclusive pre-action turns 750–850. It is mixed before the
+retained Stage 8 build source through the existing collector snapshot/injection
+boundary, with selected turn-window lanes protected from build replacement.
+The bounded pass-policy seed captures exactly its requested lane count and is
+tracked as a checkpointed bootstrap prefix. Genuine learned-policy
+continuations retire that prefix deterministically before normal append or
+Algorithm-R replacement, and mixture metrics expose the remaining count so
+early transition diagnostics reveal whether bootstrap lanes still contribute.
+The build and deathtouch reservoirs are independent exact dataclasses, and
+shared-driver, reservoir, and checkpoint guards reject swapped stream types.
+Compact rollout diagnostics report pre-750, inclusive 750–850 transition, and
+post-850 action, reward, and terminal outcomes for both seats.
+
+The format-v3 exact checkpoint persists both Stage 8 and Stage 9 reservoirs,
+their deterministic counters, version bindings, streamed byte counts, and
+SHA-256 digests. Strict loading rejects malformed, mismatched, or noncanonical
+reservoir state. Stage 6–8 checkpoints remain valid format-v3 sessions with no
+Stage 9 reservoir. The loader also accepts the exact historical format-v2
+Stage 6–8 schema; loading and resaving produce canonical format 3, while
+v2/v3 hybrids and Stage 9 metadata in v2 fail closed. Tactical manifest
+versioning comes from a constant-only module, so checkpoint import no longer
+loads the JAX tactical implementation.
+
+The new JAX/Python tactical oracle performs bounded, locally known, one-tick
+minimax with the required ordering `win > continue > draw > loss`. It handles
+touch validity, chase/source survival, third-cell and head-on defense, exact
+army/seat ties, simultaneous touches, mutual capture on both sides of turn 800,
+and build-to-pass rewriting. It always preserves or emits a canonical legal
+action. The exhaustive bounded domain is the complete product of turns
+`{799, 800}` and general, touch-source, and third-cell armies `{1, 2, 4}`:
+54 local states and all 1,283 valid joint resolver-candidate pairs have zero
+engine mismatches. Focused boundary tests also mirror the existing deathtouch,
+move-order, invalid-move, ordinary-capture, build, and mutual-capture edges.
+A separate opponent-completeness test crosses every exact-legal actor action
+with every exact-legal opponent action for both seats on the 54-state domain:
+all 78,960 composed-engine pairs prove that restricting the opponent to the
+bounded response set preserves the exhaustive worst outcome for every actor
+fallback.
+
+The held-out evaluator deterministically scans bounded, ascending candidate
+seeds per ordered dimension for exact turn-750 continuations, audits training
+seed skips and early-terminal rejections, and requires every qualifying quota
+to fill. It reuses each full state/wire/memory context across all D4
+orientations and both resolver-seat assignments, compares one-checkpoint
+resolver play with its policy-only ablation through exact turn 900, and applies
+a board-clustered 95% Student-t lower-confidence gate above a margin of at
+least 0.05. Weaker margins, changed horizons, and the quick profile are
+explicitly gate-ineligible.
+
+`make test-stage9` passes all 282 Stage 9 acceptance and regression tests in
+190.96 seconds, `make stage9-smoke` passes the frozen-feature, exact-reservoir,
+legal-defense, and engine-parity checks, and the complete worktree passes all
+726 repository tests in 546.44 seconds. No trained Stage 9 checkpoint or
+held-out gameplay report exists in this worktree, so policy competence and the
+resolver-versus-policy-only performance gate are not claimed. Stage 9 remains
+in progress at that gameplay exit gate.
 
 ---
 
