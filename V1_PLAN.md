@@ -33,7 +33,7 @@ exported.
 | 8 | Build-opportunity curriculum | 6 | in progress; implementation/performance gates pass, gameplay gates pending |
 | 9 | Deathtouch curriculum/tactics | 6 | in progress; implementation gates pass, gameplay gate pending |
 | 10 | Opponent population/promotion | 6–9 | in progress; implementation/CPU gates pass, archive/gameplay gate pending |
-| 11 | Export and C++ target | 1–3, 9 | not started |
+| 11 | Export and C++ target | 1–3, 9 | in progress; implementation/local gates pass, trained/arena-image gates pending |
 | 12 | Held-out evaluation/submission | 10–11 | not started |
 
 Run each stage as a separate bounded task. A stage may inspect later-stage
@@ -352,8 +352,10 @@ and command-level evidence are recorded in `docs/stage1.md`.
   `tests/goldens/stage1_memory_v1.txt` fixture and
   `scripts/stage1_golden.py` generation/check command. The strict parser and
   replayer reject invalid codes, ranges, shapes, dtypes, ABI headers, and
-  non-contiguous steps. The recorded fixture SHA-256 is
-  `56460b4cd36bc56fc0d0b1d9057baafd7648b3156937238c745448e5a7465f52`.
+  non-contiguous steps. The original completion fixture SHA-256 was
+  `56460b4cd36bc56fc0d0b1d9057baafd7648b3156937238c745448e5a7465f52`;
+  Stage 11's append-only contact extension changes the live digest to
+  `3316b5048fa7744875d9902edad291a2dbd5c8e3f69834bba8549990e147d549`.
 - The replay scenarios cover visible and fogged frame-zero mountains, an
   ordinary-fog hidden general, plain-to-fogged-castle discovery, castle
   capture, nonzero stale owner/army preservation, enemy-general re-fogging,
@@ -361,9 +363,10 @@ and command-level evidence are recorded in `docs/stage1.md`.
   exact-size 18x21 frames from an untouched generated competition opening,
   driven through public `GeneralsEnv.step` with a singleton pool. A real
   frontier capture refogs exactly three cells and produces 15 consecutive age
-  increments. Its realistic `known_castles` and `enemy_general` remain false;
-  compact scenarios alone freeze those discovery transitions, so Stage 11 must
-  add a competition-sized contact-phase parity trajectory.
+  increments. Its realistic `known_castles` and `enemy_general` remain false.
+  Stage 11 adds a sixth, 123-frame competition-sized trajectory that builds a
+  castle and contacts the enemy general, making both persistent fields
+  nonzero without changing either ABI.
 - Reset masks must exactly match every batch axis before the two spatial axes.
   D4 transforms dispatch field-aware `WireFrame` and `MemoryState` leaves
   even when nested in collector dicts or tuples, so multi-axis wire scalars are
@@ -1497,6 +1500,101 @@ competition/agents/my_bot_cpp/
 - JAX/C++ golden parity passes.
 - Zero protocol failures, hangs, NaNs, or illegal actions in stress matches.
 - Full-path p99 latency has explicit safety margin under the arena deadline.
+
+### Implementation record (2026-08-05)
+
+Stage 11 is in progress. `training.actor_export` and
+`scripts/stage11_export.py` define an atomic, version-1 little-endian
+float32 actor binary. Its fixed header binds every deployment ABI and model
+dimension, its named tensor records follow the canonical actor manifest, and a
+trailing SHA-256 authenticates all preceding bytes. The strict Python reader
+rejects metadata, order, shape, dtype, count, finite-value, length, and digest
+drift. Canonical base checkpoints are the production source; deterministic
+initialized fixture export is explicitly testing-only.
+
+`training.deployment` freezes the non-privileged tactical adapter: current
+wire frame, exact dimensions, persistent memory, and handshake seat are its
+only inputs. Unknown cells are neutral with zero armies, the enemy general is
+available only after discovery, and bottom/right padding is impassable.
+`competition.submission_fidelity` separately enforces first/later reply
+deadlines, exact five-int32 grammar, stale-debt/extra/malformed/missing-line
+faults, deadline-bounded nonblocking pipe I/O, crash and fault-limit forfeits,
+and one reply per observation without claiming to replace engine legality
+checks.
+
+The C++ core currently supplies the 21×21 memory automaton, all 31 feature
+planes and 16 scalars, finite masks and D4 transforms, strict authenticated
+weight loading, float32 dense-convolution/FiLM/global-broadcast inference,
+hierarchical heads, separately averaged inverse-transformed D4 conditional
+log-probabilities, and the wire-only Stage 9 tactical layer. The standalone
+entry point parses bounded handshake/frame integers, emits canonical pass for
+a malformed recoverable frame, and flushes exactly one action line per frame.
+Missing/corrupt weights, non-finite inference, or illegal decoded/tactical
+actions fall back to a row-major legal wire heuristic, with diagnostics
+confined to stderr. An EMA deadline guard degrades expensive inference to that
+heuristic while retaining the tactical resolver and periodically probing for
+recovery. `run.sh` self-builds a missing binary. `build.sh` uses portable `-O3`
+without `-march` and deliberately omits `-Werror`; clean-copy CI adds `-Werror`
+without making compiler-specific intake warnings fatal.
+
+The convolution path packs output-contiguous weights, caches layer references,
+reuses residual buffers, and runtime-dispatches AVX2/FMA only when supported;
+the portable scalar path remains parity-tested. Eight-way D4 is now the shipping
+default, with exact runtime choices `{1,2,4,8}`. `parity.cpp` exposes Stage 1
+memory replay, intermediate/log-probability/action dumps, and versioned tactical
+resolver and outcome batch modes. Those batches carry the Stage 9 exhaustive
+domains and fuzz samples across the actual C++ boundary.
+
+`scripts/stage11_benchmark.py` provides separate quiet and turn-800 engaged
+full-stdio workloads, verifies real C++ engagement/override counts, reports
+build eligibility honestly, and disables/reports the runtime guard during raw
+timing. `scripts/stage11_closed_loop.py` applies deployed subprocess actions to
+the live engine against the tracked expander and in focused build/contact
+positions. `make test-stage11` and `make bench-stage11` expose the current
+contracts; detailed commands and open gates are in `docs/stage11.md`.
+
+`make test-stage11` passes all 128 tests in 99.94 seconds, and the full
+repository passes all 1,011 tests in 802.63 seconds. A source-only clean copy
+builds the production and parity binaries under local g++ 13.3 with the
+strict C++17 warning set plus `-Werror`, and its dynamic closure contains no
+Python/JAX/ML runtime. C++ memory replay matches all 6 Stage 1 scenarios and
+180 frames, including the 123-frame 18×21 contact trajectory that makes both
+persistent discovery fields nonzero. The all-56-tensor nonzero fixture passes
+all 16 dimension pairs from 18×18 through 21×21, all D4 views, exact
+memory/features/scalars/masks/actions/tactical metadata, and selected
+intermediate/head/log-probability comparisons. Frozen absolute tolerances are
+`3e-7` for features, `5e-6` for intermediates, and `3e-6` for heads and
+log-probabilities. A seat-1 19×20 trajectory adds all 64 memory ages 0..63,
+refogged owner/army, remembered castle/general, and exact 64/64 network-action
+agreement; its aged eight-way subset is 18/18. The declared near-tie tolerance
+is `1e-5` on the complete hierarchical score, and no observed action uses it.
+
+The C++ tactical resolver passes 464 action/metadata cases. Its predictor passes
+92,532 joints: 1,283 bounded pairs, 78,960 opponent-completeness pairs, all
+12,288 Stage 9 seeded fuzz joints, and the preserved negative-index wrap case.
+The build-biased production probe emits 2/2 legal builds through the benchmark
+harness. An eight-way 64-turn closed-loop fixture match records 14 causally
+state-changing moves and zero faults, illegal actions, forfeits, or noncanonical
+passes; the focused C++ tactical action exactly matches the Python oracle and
+wins the real turn-800 transition.
+
+On one pinned core, all 1/2/4/8-way fixture modes replayed 1,200 contiguous
+18×21 frames with zero faults and zero illegal actions. Their steady p99 values
+were 6.753/9.815/17.296/25.889 ms. Shipping eight-way had a 25.233 ms median,
+25.607 ms p95, and 33.163 ms maximum, leaving 124.111 ms of p99 margin below
+the 150 ms deadline. The separate six-frame workload records five post-discovery
+C++ tactical engagements and five overrides; eight-way engaged p99 was
+25.459 ms. The quiet fixture still emits zero builds despite 551 eligible
+frames, so the dedicated build-biased and closed-loop probes carry build
+execution evidence rather than overstating the latency replay.
+
+No trained actor or deployment weights exist in this worktree. Exact g++ 12.2
+arena-image verification and retained full-game stress for the eventual trained
+champion also remain unrecorded. Those gaps keep the Stage 11 exit gate open;
+the implemented contracts, fixture parity, tactical differential, aged-memory
+trajectory, local clean build, protocol/build/closed-loop legality evidence,
+and eight-way local latency gate are complete. Full commands and evidence are
+recorded in `docs/stage11.md`.
 
 ---
 

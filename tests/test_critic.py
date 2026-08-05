@@ -434,8 +434,9 @@ def test_critic_memory_planes_cover_all_committed_stage1_histories():
         for scenario in scenarios.values()
         for step in scenario.steps
     ]
-    assert len(steps) == 57
+    assert len(steps) == 180
     assert len(scenarios["competition_engine_18x21"].steps) == 43
+    assert len(scenarios["competition_contact_18x21"].steps) == 123
 
     for step in steps:
         memory = step.expected

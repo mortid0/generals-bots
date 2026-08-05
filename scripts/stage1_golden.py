@@ -467,6 +467,113 @@ def _competition_engine_18x21():
     return _record("competition_engine_18x21", inputs)
 
 
+def _competition_contact_18x21():
+    """Record a real build-and-contact trajectory on a competition rectangle.
+
+    The earlier long opening deliberately stops before either persistent
+    discovery occurs. Stage 11 needs one deployment-sized sequence in which
+    the actor first builds a castle, then walks far enough to reveal the enemy
+    general. Decisions below are state-driven rather than tied to exact turn
+    numbers, so a harmless production-phase change does not silently turn the
+    fixture into an impossible script.
+    """
+    height, width = 18, 21
+    env = GeneralsEnv(mode="competition", pool_size=1)
+    grid = generate_grid(
+        jrandom.PRNGKey(32),
+        grid_dims=(height, width),
+        pad_to=env.pad_to,
+        mountain_density_range=env.mountain_density_range,
+        num_castles_range=env.num_castles_range,
+        min_generals_distance=env.min_generals_distance,
+        max_generals_distance=env.max_generals_distance,
+        castle_val_range=env.castle_val_range,
+    )
+    grid = build_castles_modifier.strip_neutral_castles(grid)[:height, :width]
+    state = game.create_initial_state(
+        grid.astype(jnp.int32), grid_dims=(height, width)
+    )
+    pool = jax.tree.map(lambda leaf: leaf[None], state)
+
+    general_0 = tuple(int(value) for value in state.general_positions[0])
+    general_1 = tuple(int(value) for value in state.general_positions[1])
+    path = _shortest_path(np.asarray(state.passable), general_0, general_1)
+    if len(path) - 1 != 17:
+        raise ValueError(
+            "competition contact seed walking distance changed: "
+            f"got {len(path) - 1}, expected 17"
+        )
+
+    build_index = 7
+    reveal_index = len(path) - 2
+    path_index = 0
+    built = False
+    inputs = []
+    for _ in range(240):
+        frame = W.encode_wire(game.get_observation(state, 0))
+        operation = "INIT" if not inputs else "UPDATE"
+        inputs.append(
+            (operation, f"contact_turn_{int(state.time):03d}", frame)
+        )
+
+        enemy_visible = bool(
+            jnp.any(
+                (frame.type_grid == W.TYPE_GENERAL)
+                & (frame.owner_grid == W.OWNER_OPP)
+            )
+        )
+        if built and enemy_visible:
+            break
+
+        action_0 = _PASS
+        if not built:
+            if path_index == 0 and int(state.armies[general_0]) < 50:
+                pass
+            elif path_index < build_index:
+                action_0 = _move_action(
+                    path[path_index], path[path_index + 1]
+                )
+                path_index += 1
+            else:
+                build_cost = int(
+                    build_castles_modifier.build_cost_grid(state, 0)[
+                        path[build_index]
+                    ]
+                )
+                if int(state.armies[path[build_index]]) >= build_cost:
+                    action_0 = jnp.asarray(
+                        [2, path[build_index][0], path[build_index][1], 0, 0],
+                        dtype=jnp.int32,
+                    )
+                    built = True
+        elif path_index < reveal_index:
+            steps_left = reveal_index - path_index
+            if int(state.armies[path[path_index]]) >= steps_left + 2:
+                action_0 = _move_action(
+                    path[path_index], path[path_index + 1]
+                )
+                path_index += 1
+
+        actions = jnp.stack([action_0, _PASS])
+        timestep, state = env.step(state, actions, pool)
+        if bool(timestep.terminated) or bool(timestep.truncated):
+            raise ValueError("competition contact fixture ended before discovery")
+    else:
+        raise ValueError("competition contact fixture exceeded 240 turns")
+
+    if not bool(state.castles[path[build_index]]):
+        raise ValueError("competition contact fixture castle was not built")
+    scenario = _record("competition_contact_18x21", inputs)
+    final = scenario.steps[-1].expected
+    if not bool(jnp.any(final.known_castles)):
+        raise ValueError("competition contact fixture did not remember a castle")
+    if not bool(jnp.any(final.enemy_general)):
+        raise ValueError(
+            "competition contact fixture did not discover the enemy general"
+        )
+    return scenario
+
+
 def build_scenarios():
     """Build the deterministic semantic cases in canonical order."""
     return (
@@ -475,6 +582,7 @@ def build_scenarios():
         _enemy_general_refog(),
         _continuation_and_reset(),
         _competition_engine_18x21(),
+        _competition_contact_18x21(),
     )
 
 

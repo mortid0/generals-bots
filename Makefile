@@ -1,10 +1,11 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
 .PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5
-.PHONY: test-stage6 test-stage7 test-stage8 test-stage9 test-stage10
+.PHONY: test-stage6 test-stage7 test-stage8 test-stage9 test-stage10 test-stage11
 .PHONY: stage1-golden stage1-golden-update stage3-golden
 .PHONY: stage3-golden-update stage6-smoke stage7-smoke stage8-smoke
 .PHONY: stage9-smoke stage10-smoke
 .PHONY: bench-stage3 bench-stage4 bench-stage5 bench-stage6 bench-stage7 bench-stage8
+.PHONY: bench-stage11
 
 UV ?= uv
 UV_VERSION ?= 0.9.18
@@ -13,6 +14,8 @@ CPU_ENV ?= .venv-cpu
 TRAIN_ENV ?= .venv-train
 CPU_PYTHON := $(CPU_ENV)/bin/python
 TRAIN_PYTHON := $(TRAIN_ENV)/bin/python
+STAGE11_BENCH_WEIGHTS ?= /tmp/generals-bots-stage11-benchmark-fixture.bin
+STAGE11_BENCH_ARGS ?=
 
 check-uv:
 	@test "$$($(UV) --version)" = "uv $(UV_VERSION)" || { \
@@ -139,6 +142,18 @@ test-stage10:
 		tests/test_stage10_train.py \
 		tests/test_stage10_archive.py
 
+test-stage11:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_stage11_export.py \
+		tests/test_stage11_deployment.py \
+		tests/test_stage11_protocol.py \
+		tests/test_stage11_benchmark.py \
+		tests/test_stage11_closed_loop.py \
+		tests/test_stage11_cpp.py \
+		tests/test_stage11_runtime_hardening.py \
+		tests/test_stage11_tactical_cpp.py \
+		tests/test_stage11_trajectory_cpp.py
+
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
 
@@ -217,7 +232,16 @@ test-focused:
 		tests/test_stage10_evaluate.py \
 		tests/test_stage10_smoke.py \
 		tests/test_stage10_train.py \
-		tests/test_stage10_archive.py
+		tests/test_stage10_archive.py \
+		tests/test_stage11_export.py \
+		tests/test_stage11_deployment.py \
+		tests/test_stage11_protocol.py \
+		tests/test_stage11_benchmark.py \
+		tests/test_stage11_closed_loop.py \
+		tests/test_stage11_cpp.py \
+		tests/test_stage11_runtime_hardening.py \
+		tests/test_stage11_tactical_cpp.py \
+		tests/test_stage11_trajectory_cpp.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py
@@ -249,6 +273,12 @@ bench-stage8:
 		--num-epochs 4 --num-minibatches 64 --samples 1 \
 		--compute-dtype bfloat16 --seed 20260803 \
 		--reservoir-fill capacity
+
+bench-stage11:
+	$(CPU_PYTHON) scripts/stage11_export.py --fixture-seed 7 \
+		--output $(STAGE11_BENCH_WEIGHTS)
+	$(CPU_PYTHON) scripts/stage11_benchmark.py \
+		--weights $(STAGE11_BENCH_WEIGHTS) $(STAGE11_BENCH_ARGS)
 
 # Local match between two reference bots under the competition ruleset
 match:

@@ -129,6 +129,24 @@ def test_golden_scenarios_pin_required_memory_semantics():
             jnp.all(step.expected.turns_since_seen[refogged] == expected_age)
         )
 
+    contact = scenarios["competition_contact_18x21"].steps
+    assert contact[0].operation == "INIT"
+    assert all(step.operation == "UPDATE" for step in contact[1:])
+    assert all(step.frame.type_grid.shape == (18, 21) for step in contact)
+    assert [int(step.frame.turn) for step in contact] == list(
+        range(len(contact))
+    )
+    assert not bool(contact[0].expected.known_castles.any())
+    assert not bool(contact[0].expected.enemy_general.any())
+    assert bool(contact[-1].expected.known_castles.any())
+    assert bool(contact[-1].expected.enemy_general.any())
+    assert bool(
+        jnp.any(
+            (contact[-1].frame.type_grid == W.TYPE_GENERAL)
+            & (contact[-1].frame.owner_grid == W.OWNER_OPP)
+        )
+    )
+
 
 @pytest.mark.parametrize(
     ("line", "replacement", "message"),

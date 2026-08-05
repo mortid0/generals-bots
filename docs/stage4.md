@@ -123,12 +123,13 @@ with shape `(2,H,W)`; `observed_turns` has shape `(2,)` and exact dtype
 `OWNER_ME`/`OWNER_OPP` encoding, so the adapter reorders the blocks but never
 rewrites their owner codes.
 
-All nine projection formulas are checked independently against all 57
-transitions in the committed Stage 1 fixture. That includes the 43-frame
-competition-engine trajectory with real refog aging through 15 turns, plus
-the castle-discovery and enemy-general histories whose monotone channels
-become nonzero. The existing learner/opponent reorder test then pins the same
-projection for both 9-plane blocks.
+All nine projection formulas are checked independently against every
+transition in the committed Stage 1 fixture. The original Stage 4 record had
+57 transitions; Stage 11 extends the live fixture to 180 with a 123-frame
+competition contact trajectory. Coverage includes the 43-frame opening with
+real refog aging through 15 turns and the castle/enemy-general histories whose
+monotone channels become nonzero. The existing learner/opponent reorder test
+then pins the same projection for both 9-plane blocks.
 
 ### Ordered scalar channels
 
@@ -320,7 +321,8 @@ The final verification commands and results are:
 
 Tests cover every competition dimension, finite forwards and gradients,
 strict shape/dtype validation, active padding, learner-seat and memory-block
-reordering, all 57 Stage 1 memory histories, enforced observation-turn
+reordering, all committed Stage 1 memory histories (57 in this original
+record; 180 after the Stage 11 extension), enforced observation-turn
 alignment, mixed-seat batched JIT conversion, terminal general identity,
 hidden-state actor invariance and deterministic critic sensitivity, exact
 win/loss/draw signs, truncation validity, independent head parameters and

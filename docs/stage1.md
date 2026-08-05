@@ -302,11 +302,15 @@ modifier composition changes make fixture check mode fail instead of silently
 bypassing the modifier. A real frontier capture makes exactly three previously
 visible cells re-enter fog, then ages them from 1 through 15.
 
-This large scenario covers competition-sized mountains, visibility transitions,
-and fog aging, but its `known_castles` and `enemy_general` fields remain
-false. The compact scenarios freeze those discovery semantics. Before Stage 11
-parity acceptance, add a competition-sized contact-phase trajectory in which
-both fields become nonzero.
+This opening scenario covers competition-sized mountains, visibility
+transitions, and fog aging while deliberately ending before either persistent
+discovery. Stage 11 extends the same canonical fixture with a second,
+engine-derived 18x21 trajectory. Player 0 waits for production, advances seven
+walking steps, builds a real castle under the competition price rule, waits for
+that castle to produce enough army, and advances until the enemy general is
+visible. The 123 contiguous frames make both `known_castles` and
+`enemy_general` nonzero and retain the complete post-observation memory for
+the C++ replay consumer.
 
 Run the Stage 1 acceptance tests and the repository suite:
 
@@ -321,7 +325,7 @@ Final evidence:
 
 | Evidence | Result |
 |---|---|
-| Golden regeneration/check command and fixture digest | `make stage1-golden` passed; `sha256=56460b4cd36bc56fc0d0b1d9057baafd7648b3156937238c745448e5a7465f52`. |
+| Golden regeneration/check command and fixture digest | Stage 11 extension: `make stage1-golden` passed; `sha256=3316b5048fa7744875d9902edad291a2dbd5c8e3f69834bba8549990e147d549`. |
 | Stage 1 focused tests | `make test-stage1`: 36 passed in 21.65s. Adjacent early-stage suite, `make test-focused`: 55 passed in 40.26s. |
 | Full repository test suite | `make test`: 143 passed in 69.43s. |
 | Benchmark command/result | Not applicable: Stage 1 has no performance or throughput gate. |
