@@ -40,12 +40,14 @@ def main(argv=None) -> int:
         _driver.DEFAULT_CURRICULUM_FACTORY,
         _driver.PROGRAM_NAME,
         _driver.REQUIRED_CURRICULUM_STAGE,
+        _driver.REQUIRED_CURRICULUM_VALIDATOR,
     )
     _driver.DEFAULT_CHECKPOINT = DEFAULT_CHECKPOINT
     _driver.DEFAULT_LOG_INTERVAL = DEFAULT_LOG_INTERVAL
     _driver.DEFAULT_CURRICULUM_FACTORY = _default_curriculum_state
     _driver.PROGRAM_NAME = "stage8_train"
     _driver.REQUIRED_CURRICULUM_STAGE = 8
+    _driver.REQUIRED_CURRICULUM_VALIDATOR = None
     try:
         return _driver.main(argv)
     finally:
@@ -55,6 +57,7 @@ def main(argv=None) -> int:
             _driver.DEFAULT_CURRICULUM_FACTORY,
             _driver.PROGRAM_NAME,
             _driver.REQUIRED_CURRICULUM_STAGE,
+            _driver.REQUIRED_CURRICULUM_VALIDATOR,
         ) = previous
 
 

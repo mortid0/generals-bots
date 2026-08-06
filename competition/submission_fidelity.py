@@ -20,7 +20,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterator, TextIO, TypeAlias
+from typing import BinaryIO, Iterator, Mapping, TextIO, TypeAlias
 
 
 Action: TypeAlias = tuple[int, int, int, int, int]
@@ -158,11 +158,16 @@ class _NonblockingLineReader:
         self._buffer = bytearray()
         self._discard_oversize = False
         self._eof = False
+        self._partial_at_eof = False
         os.set_blocking(self._fd, False)
 
     @property
     def has_partial(self) -> bool:
-        return bool(self._buffer) or self._discard_oversize
+        return (
+            bool(self._buffer)
+            or self._discard_oversize
+            or self._partial_at_eof
+        )
 
     def close(self) -> None:
         self._selector.close()
@@ -171,6 +176,11 @@ class _NonblockingLineReader:
         if self._discard_oversize:
             newline = self._buffer.find(b"\n")
             if newline < 0:
+                if self._eof:
+                    self._partial_at_eof = True
+                    self._discard_oversize = False
+                    self._buffer.clear()
+                    return _ReadEvent(_ReadKind.EOF)
                 self._buffer.clear()
                 return None
             del self._buffer[: newline + 1]
@@ -192,6 +202,7 @@ class _NonblockingLineReader:
         if self._eof:
             # A partial, unterminated action is not a line.  Process exit is a
             # crash regardless of whether some bytes preceded the EOF.
+            self._partial_at_eof = bool(self._buffer)
             self._buffer.clear()
             return _ReadEvent(_ReadKind.EOF)
         return None
@@ -253,6 +264,8 @@ class SubmissionHarness:
         width: int,
         config: HarnessConfig | None = None,
         stderr: int | TextIO | None = None,
+        env: Mapping[str, str] | None = None,
+        unset_env: tuple[str, ...] = (),
     ):
         self.run_sh = Path(run_sh).resolve()
         if not self.run_sh.is_file():
@@ -268,10 +281,25 @@ class SubmissionHarness:
         self.forfeited = False
         self.forfeit: ForfeitKind | None = None
         self._closed = False
+        self.shutdown_forced = False
+        self.exit_code: int | None = None
+        self.trailing_stdout = False
         self._stale_debt = 0
         self._unsolicited_pending = False
         self._pending_input = bytearray()
 
+        if type(unset_env) is not tuple or any(
+            type(name) is not str or not name or "\x00" in name or "=" in name
+            for name in unset_env
+        ):
+            raise ValueError("unset_env must contain valid environment names")
+        process_env = None
+        if env is not None or unset_env:
+            process_env = os.environ.copy()
+            for name in unset_env:
+                process_env.pop(name, None)
+        if env is not None:
+            process_env.update(env)
         self.process = subprocess.Popen(
             ["bash", str(self.run_sh)],
             cwd=str(self.run_sh.parent),
@@ -279,6 +307,7 @@ class SubmissionHarness:
             stdout=subprocess.PIPE,
             stderr=stderr,
             bufsize=0,
+            env=process_env,
         )
         assert self.process.stdin is not None
         assert self.process.stdout is not None
@@ -505,14 +534,29 @@ class SubmissionHarness:
         try:
             self.process.wait(timeout=self.config.shutdown_timeout_s)
         except subprocess.TimeoutExpired:
+            self.shutdown_forced = True
             self.process.terminate()
             try:
                 self.process.wait(timeout=self.config.shutdown_timeout_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        self.exit_code = self.process.returncode
+        trailing = self._reader.drain()
+        self.trailing_stdout = trailing.has_reply_data
         self._write_selector.close()
         self._reader.close()
+
+    @property
+    def closed_cleanly(self) -> bool:
+        """Whether EOF produced an unforced successful process exit."""
+
+        return bool(
+            self._closed
+            and not self.shutdown_forced
+            and self.exit_code == 0
+            and not self.trailing_stdout
+        )
 
 
 def iter_observation_frames(stream: TextIO, height: int) -> Iterator[str]:

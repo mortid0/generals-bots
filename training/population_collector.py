@@ -23,6 +23,14 @@ from training import collector as R
 from training import features as F
 from training import learner as L
 from training import policy as P
+from training.script_catalog import (
+    SCRIPT_EXPANDER,
+    SCRIPT_HARVESTER,
+    SCRIPT_HUNTER,
+    SCRIPT_NAMES,
+    SCRIPT_PASS,
+    SCRIPT_RANDOM,
+)
 
 
 POPULATION_COLLECTOR_VERSION = 2
@@ -31,19 +39,6 @@ SCRIPT_POLICY_VERSION = 2
 KIND_LATEST = "latest_self"
 KIND_HISTORICAL = "historical"
 KIND_SCRIPTED = "scripted"
-
-SCRIPT_EXPANDER = 1
-SCRIPT_RANDOM = 2
-SCRIPT_PASS = 3
-SCRIPT_HUNTER = 4
-SCRIPT_HARVESTER = 5
-SCRIPT_NAMES = {
-    "expander": SCRIPT_EXPANDER,
-    "harvester": SCRIPT_HARVESTER,
-    "hunter": SCRIPT_HUNTER,
-    "random": SCRIPT_RANDOM,
-    "pass": SCRIPT_PASS,
-}
 
 _DIRECTIONS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _HUNTER = HunterAgent("stage10-hunter")

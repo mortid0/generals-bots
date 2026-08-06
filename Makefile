@@ -1,6 +1,7 @@
 .PHONY: test test-focused bench match check-uv lock env-cpu env-train env-report reference-build baseline
 .PHONY: test-stage1 test-stage2 test-stage3 test-stage4 test-stage5
 .PHONY: test-stage6 test-stage7 test-stage8 test-stage9 test-stage10 test-stage11
+.PHONY: test-stage12
 .PHONY: stage1-golden stage1-golden-update stage3-golden
 .PHONY: stage3-golden-update stage6-smoke stage7-smoke stage8-smoke
 .PHONY: stage9-smoke stage10-smoke
@@ -125,6 +126,7 @@ test-stage9:
 		tests/test_stage9_checkpoint.py \
 		tests/test_stage9_tactical.py \
 		tests/test_stage9_train.py \
+		tests/test_stage9_bootstrap_train.py \
 		tests/test_stage9_evaluate.py \
 		tests/test_stage9_smoke.py
 
@@ -153,6 +155,18 @@ test-stage11:
 		tests/test_stage11_runtime_hardening.py \
 		tests/test_stage11_tactical_cpp.py \
 		tests/test_stage11_trajectory_cpp.py
+
+test-stage12:
+	$(CPU_PYTHON) -m pytest -q \
+		tests/test_stage12_action_trace.py \
+		tests/test_stage12_arena_attestation.py \
+		tests/test_stage12_cpp_evaluate.py \
+		tests/test_stage12_evaluate.py \
+		tests/test_stage12_evaluation.py \
+		tests/test_stage12_policy.py \
+		tests/test_stage12_rehearsal.py \
+		tests/test_stage12_rehearse.py \
+		tests/test_stage12_subprocess.py
 
 stage1-golden:
 	$(CPU_PYTHON) scripts/stage1_golden.py --check
@@ -220,6 +234,7 @@ test-focused:
 		tests/test_stage9_checkpoint.py \
 		tests/test_stage9_tactical.py \
 		tests/test_stage9_train.py \
+		tests/test_stage9_bootstrap_train.py \
 		tests/test_stage9_evaluate.py \
 		tests/test_stage9_smoke.py \
 		tests/test_stage10_learner.py \
@@ -241,7 +256,15 @@ test-focused:
 		tests/test_stage11_cpp.py \
 		tests/test_stage11_runtime_hardening.py \
 		tests/test_stage11_tactical_cpp.py \
-		tests/test_stage11_trajectory_cpp.py
+		tests/test_stage11_trajectory_cpp.py \
+		tests/test_stage12_arena_attestation.py \
+		tests/test_stage12_cpp_evaluate.py \
+		tests/test_stage12_evaluate.py \
+		tests/test_stage12_evaluation.py \
+		tests/test_stage12_policy.py \
+		tests/test_stage12_rehearsal.py \
+		tests/test_stage12_rehearse.py \
+		tests/test_stage12_subprocess.py
 
 bench:
 	$(TRAIN_PYTHON) bench.py
@@ -302,6 +325,8 @@ env-report:
 
 reference-build:
 	$(CPU_PYTHON) scripts/stage0_baseline.py --build-only
+	bash competition/agents/expander_cpp/build.sh
+	bash competition/agents/expander_rust/build.sh
 
 # One deterministic, seat-swapped smoke baseline. Stage reports should add
 # larger seed sets rather than silently treating two games as an evaluation.

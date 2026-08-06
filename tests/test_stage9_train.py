@@ -74,6 +74,7 @@ def test_entrypoint_installs_stage9_defaults_and_restores_driver(monkeypatch):
         S9._driver.DEFAULT_CURRICULUM_FACTORY,
         S9._driver.PROGRAM_NAME,
         S9._driver.REQUIRED_CURRICULUM_STAGE,
+        S9._driver.REQUIRED_CURRICULUM_VALIDATOR,
     )
 
     def fake_main(argv):
@@ -82,6 +83,7 @@ def test_entrypoint_installs_stage9_defaults_and_restores_driver(monkeypatch):
         assert S9._driver.DEFAULT_CURRICULUM_FACTORY is S9._default_curriculum_state
         assert S9._driver.PROGRAM_NAME == "stage9_train"
         assert S9._driver.REQUIRED_CURRICULUM_STAGE == 9
+        assert S9._driver.REQUIRED_CURRICULUM_VALIDATOR is None
         return 19
 
     monkeypatch.setattr(S9._driver, "main", fake_main)
@@ -92,6 +94,7 @@ def test_entrypoint_installs_stage9_defaults_and_restores_driver(monkeypatch):
         S9._driver.DEFAULT_CURRICULUM_FACTORY,
         S9._driver.PROGRAM_NAME,
         S9._driver.REQUIRED_CURRICULUM_STAGE,
+        S9._driver.REQUIRED_CURRICULUM_VALIDATOR,
     ) == original
 
 

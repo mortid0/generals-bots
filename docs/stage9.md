@@ -256,16 +256,50 @@ owned by Stage 11 and is not claimed here.
 
 ## Training, smoke, and held-out evaluation
 
-A new Stage 9 run retains the mature opening/build settings and creates both
-reservoirs in exact checkpoint format 3:
+The Stage 7, 8, and 9 entry points are strict siblings, not a resumable chain:
+each requires its own exact curriculum stage, and its curriculum factory runs
+only for a new session. For the V1 production run, start one Stage 9 session
+that composes both reservoirs with the real Stage 7 opening schedule. First
+retain an integrated opening-phase reference from that same session:
 
 ```bash
-.venv-train/bin/python scripts/stage9_train.py --platform gpu \
-  --checkpoint artifacts/checkpoints/stage9_latest.checkpoint \
-  --target-environment-steps 100000000 \
+.venv-train/bin/python scripts/stage9_bootstrap_train.py --platform gpu \
+  --checkpoint artifacts/checkpoints/stage9_bootstrap_opening.checkpoint \
+  --target-environment-steps 20000000 \
+  --decay-environment-steps 100000000 \
   --checkpoint-interval 10 --log-interval 10 \
-  --log-path artifacts/logs/stage9.jsonl
+  --log-path artifacts/logs/stage9_bootstrap_opening.jsonl
 ```
+
+Then continue the same weights and curriculum lineage to the final target:
+
+```bash
+.venv-train/bin/python scripts/stage9_bootstrap_train.py --platform gpu \
+  --resume-from artifacts/checkpoints/stage9_bootstrap_opening.checkpoint \
+  --checkpoint artifacts/checkpoints/stage9_bootstrap_latest.checkpoint \
+  --target-environment-steps 100000000 \
+  --decay-environment-steps 100000000 \
+  --checkpoint-interval 10 --log-interval 10 \
+  --log-path artifacts/logs/stage9_bootstrap.jsonl
+```
+
+The resulting checkpoint is Stage 9, has a base opening-assignment probability
+of 0.90 for the first 20 million environment steps and decays it to zero over
+the next 60 million, and carries both default reservoirs. Reservoir injection
+can dilute the observed opening-lane fraction; 0.90 is the assignment schedule,
+not a guaranteed batch composition. Bootstrap resume accepts only this exact
+integrated curriculum lineage, so mature Stage 9 and Stage 7/8 checkpoints fail
+closed. The original `stage9_train.py` remains the explicit mature-only entry
+point with opening probability fixed at zero and PBRS fixed at 0.10.
+
+Use the retained integrated opening checkpoint—not a standalone Stage 7
+checkpoint—as `stage7_evaluate.py --reference-checkpoint`; the evaluator
+requires reference and current checkpoints to share exact curriculum metadata
+and run provenance. The final integrated checkpoint also contains the build
+and deathtouch configurations required by the Stage 8 and Stage 9 evaluators.
+The 20-million target stops at the first complete rollout boundary at or above
+that value. The explicit 100-million decay horizon is checkpoint-bound in
+phase one and repeated on resume as a compatibility assertion.
 
 The deterministic CPU smoke checks the already-frozen turn-799/800/900
 feature values, captures and reinjects one genuine full collector lane,

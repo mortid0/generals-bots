@@ -31,6 +31,7 @@ import jax.numpy as jnp  # noqa: E402
 import jax.random as jrandom  # noqa: E402
 import numpy as np  # noqa: E402
 
+from competition.fixed_boards import generate_fixed_board  # noqa: E402
 from generals.core import game  # noqa: E402
 from generals.core.env import GeneralsEnv  # noqa: E402
 from generals.modifiers import build_castles as BC  # noqa: E402
@@ -496,32 +497,6 @@ def _normalize_dimension(value: Sequence[int]) -> tuple[int, int]:
         _exact_int(value[0], "dimension height", minimum=1),
         _exact_int(value[1], "dimension width", minimum=1),
     )
-
-
-def generate_fixed_board(
-    seed: int,
-    dimension: tuple[int, int],
-    *,
-    env: GeneralsEnv | None = None,
-):
-    """Generate Stage 9's exact competition board for one manifest case."""
-    seed = _exact_int(seed, "board seed", minimum=0, maximum=0xFFFFFFFF)
-    height, width = _normalize_dimension(dimension)
-    env = GeneralsEnv(mode="competition", pool_size=16) if env is None else env
-    if env.mode != "competition" or env.pool_size != 16:
-        raise ValueError("promotion boards require competition mode and pool_size=16")
-    if not (
-        env.min_grid_size <= height <= env.max_grid_size
-        and env.min_grid_size <= width <= env.max_grid_size
-    ):
-        raise ValueError(
-            "promotion dimensions must lie inside the competition size range"
-        )
-    board_key = jrandom.fold_in(
-        jrandom.PRNGKey(seed),
-        height * 32 + width,
-    )
-    return env._make_single_state_fixed(board_key, height, width)
 
 
 def _script_action(

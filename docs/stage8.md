@@ -181,6 +181,10 @@ can be started with:
   --log-path artifacts/logs/stage8.jsonl
 ```
 
+This is a standalone Stage 8 run, not a weight-transfer step between Stage 7
+and Stage 9. The combined V1 production path is
+`scripts/stage9_bootstrap_train.py`, documented in `docs/stage9.md`.
+
 `scripts/stage8_evaluate.py` plays the checkpoint actor directly against a
 same-checkpoint no-build ablation. The ablation empties only the build mask at
 the policy boundary and renormalizes move/pass probabilities; it is asserted

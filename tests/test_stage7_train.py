@@ -42,16 +42,32 @@ def test_stage7_defaults_enable_the_versioned_opening_curriculum():
 
 
 def test_stage7_installs_a_log_gated_default_and_restores_driver(monkeypatch):
-    original = S7._driver.DEFAULT_LOG_INTERVAL
+    original = (
+        S7._driver.DEFAULT_CHECKPOINT,
+        S7._driver.DEFAULT_LOG_INTERVAL,
+        S7._driver.DEFAULT_CURRICULUM_FACTORY,
+        S7._driver.PROGRAM_NAME,
+        S7._driver.REQUIRED_CURRICULUM_STAGE,
+        S7._driver.REQUIRED_CURRICULUM_VALIDATOR,
+    )
 
     def fake_main(_argv):
         assert S7._driver.DEFAULT_LOG_INTERVAL == S7.DEFAULT_LOG_INTERVAL == 10
+        assert S7._driver.REQUIRED_CURRICULUM_STAGE == 7
+        assert S7._driver.REQUIRED_CURRICULUM_VALIDATOR is None
         return 0
 
     monkeypatch.setattr(S7._driver, "main", fake_main)
 
     assert S7.main([]) == 0
-    assert S7._driver.DEFAULT_LOG_INTERVAL == original
+    assert (
+        S7._driver.DEFAULT_CHECKPOINT,
+        S7._driver.DEFAULT_LOG_INTERVAL,
+        S7._driver.DEFAULT_CURRICULUM_FACTORY,
+        S7._driver.PROGRAM_NAME,
+        S7._driver.REQUIRED_CURRICULUM_STAGE,
+        S7._driver.REQUIRED_CURRICULUM_VALIDATOR,
+    ) == original
 
 
 def test_enabled_curriculum_checkpoint_roundtrip(tmp_path):

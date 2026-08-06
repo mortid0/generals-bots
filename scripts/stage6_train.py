@@ -58,6 +58,7 @@ DEFAULT_CHECKPOINT = Path("artifacts/checkpoints/stage6_latest.checkpoint")
 DEFAULT_CURRICULUM_FACTORY = None
 PROGRAM_NAME = "stage6_train"
 REQUIRED_CURRICULUM_STAGE = None
+REQUIRED_CURRICULUM_VALIDATOR = None
 
 
 @dataclass(frozen=True)
@@ -1856,22 +1857,27 @@ def _run_locked(args, *, locks: CheckpointRunLocks | None = None) -> None:
         )
 
 
-def _run_with_preserved(args, *, locks, preserved) -> None:
-    session, mode = _prepare_session(args)
+def _validate_required_curriculum_state(curriculum_state) -> None:
     if REQUIRED_CURRICULUM_STAGE is not None:
         curriculum_config = CU.config_from_curriculum_state(
-            session.curriculum_state
+            curriculum_state
         )
         if (
             curriculum_config is None
-            or session.curriculum_state.get("stage")
-            != REQUIRED_CURRICULUM_STAGE
+            or curriculum_state.get("stage") != REQUIRED_CURRICULUM_STAGE
         ):
             raise ValueError(
                 f"{PROGRAM_NAME} requires an enabled Stage "
                 f"{REQUIRED_CURRICULUM_STAGE} curriculum checkpoint; "
                 "start a new run or provide an explicitly upgraded checkpoint"
             )
+    if REQUIRED_CURRICULUM_VALIDATOR is not None:
+        REQUIRED_CURRICULUM_VALIDATOR(curriculum_state)
+
+
+def _run_with_preserved(args, *, locks, preserved) -> None:
+    session, mode = _prepare_session(args)
+    _validate_required_curriculum_state(session.curriculum_state)
     _validate_training_targets(
         session,
         target_updates=args.target_updates,

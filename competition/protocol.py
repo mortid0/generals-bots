@@ -53,16 +53,29 @@ def encode_handshake(player_id: int, H: int, W: int) -> str:
     return f"{player_id} {H} {W}\n"
 
 
-def encode_observation(obs: Observation) -> str:
-    """Encode a perspective-baked Observation into the wire-protocol frame."""
+def encode_observation(
+    obs: Observation, grid_dims: tuple[int, int] | None = None
+) -> str:
+    """Encode an observation, optionally cropping a padded engine rectangle."""
     armies = np.asarray(obs.armies, dtype=np.int32)
-    H, W = armies.shape
+    padded_height, padded_width = armies.shape
+    if grid_dims is None:
+        H, W = padded_height, padded_width
+    else:
+        if type(grid_dims) is not tuple or len(grid_dims) != 2:
+            raise TypeError("grid_dims must be a (height, width) tuple")
+        if any(type(value) is not int for value in grid_dims):
+            raise TypeError("grid_dims values must be integers")
+        H, W = grid_dims
+        if not (1 <= H <= padded_height and 1 <= W <= padded_width):
+            raise ValueError("grid_dims must lie inside the observation rectangle")
+        armies = armies[:H, :W]
 
-    fog = np.asarray(obs.fog_cells, dtype=bool)
-    structures_fog = np.asarray(obs.structures_in_fog, dtype=bool)
-    mountains = np.asarray(obs.mountains, dtype=bool)
-    castles = np.asarray(obs.castles, dtype=bool)
-    generals = np.asarray(obs.generals, dtype=bool)
+    fog = np.asarray(obs.fog_cells, dtype=bool)[:H, :W]
+    structures_fog = np.asarray(obs.structures_in_fog, dtype=bool)[:H, :W]
+    mountains = np.asarray(obs.mountains, dtype=bool)[:H, :W]
+    castles = np.asarray(obs.castles, dtype=bool)[:H, :W]
+    generals = np.asarray(obs.generals, dtype=bool)[:H, :W]
 
     type_grid = np.full((H, W), TYPE_PLAIN, dtype=np.int32)
     type_grid[fog] = TYPE_FOG
@@ -71,8 +84,8 @@ def encode_observation(obs: Observation) -> str:
     type_grid[castles] = TYPE_CASTLE
     type_grid[generals] = TYPE_GENERAL
 
-    owned = np.asarray(obs.owned_cells, dtype=bool)
-    opp = np.asarray(obs.opponent_cells, dtype=bool)
+    owned = np.asarray(obs.owned_cells, dtype=bool)[:H, :W]
+    opp = np.asarray(obs.opponent_cells, dtype=bool)[:H, :W]
     owner_grid = np.full((H, W), OWNER_NEUTRAL, dtype=np.int32)
     owner_grid[owned] = OWNER_ME
     owner_grid[opp] = OWNER_OPP

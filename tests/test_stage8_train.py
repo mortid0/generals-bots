@@ -181,6 +181,7 @@ def test_stage8_installs_all_driver_defaults_and_restores_them(monkeypatch):
         S8._driver.DEFAULT_CURRICULUM_FACTORY,
         S8._driver.PROGRAM_NAME,
         S8._driver.REQUIRED_CURRICULUM_STAGE,
+        S8._driver.REQUIRED_CURRICULUM_VALIDATOR,
     )
 
     def fake_main(argv):
@@ -190,6 +191,7 @@ def test_stage8_installs_all_driver_defaults_and_restores_them(monkeypatch):
         assert S8._driver.DEFAULT_CURRICULUM_FACTORY is S8._default_curriculum_state
         assert S8._driver.PROGRAM_NAME == "stage8_train"
         assert S8._driver.REQUIRED_CURRICULUM_STAGE == 8
+        assert S8._driver.REQUIRED_CURRICULUM_VALIDATOR is None
         return 17
 
     monkeypatch.setattr(S8._driver, "main", fake_main)
@@ -201,6 +203,7 @@ def test_stage8_installs_all_driver_defaults_and_restores_them(monkeypatch):
         S8._driver.DEFAULT_CURRICULUM_FACTORY,
         S8._driver.PROGRAM_NAME,
         S8._driver.REQUIRED_CURRICULUM_STAGE,
+        S8._driver.REQUIRED_CURRICULUM_VALIDATOR,
     ) == original
 
 

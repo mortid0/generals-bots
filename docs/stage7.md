@@ -151,6 +151,13 @@ A new bounded training run can be started with:
   --log-path artifacts/logs/stage7.jsonl
 ```
 
+This is a standalone Stage 7 run for its stage-specific evidence. It cannot be
+resumed into the Stage 8 or Stage 9 entry points. The combined V1 production
+path is `scripts/stage9_bootstrap_train.py`, documented in `docs/stage9.md`.
+For the combined run's retention gate, preserve the earlier Stage 9 bootstrap
+checkpoint from that same run; a standalone Stage 7 checkpoint has different
+curriculum metadata and is not a valid reference.
+
 After retaining an opening-phase reference checkpoint and completing
 full-game fine-tuning, run the exit evaluator with:
 

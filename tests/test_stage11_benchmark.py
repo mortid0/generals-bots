@@ -7,15 +7,83 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax.numpy as jnp
+import pytest
 
+from competition import arena_attestation as AA
 from scripts import stage11_benchmark as B
 from training import memory as M
 from training import wire as W
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _arena_attestation(*, passed: bool = True) -> AA.ArenaRuntimeAttestation:
+    gib = 1024 * 1024 * 1024
+    probes = AA.ArenaProbeSet(
+        affinity_cpus=(lambda: (3,)) if passed else (lambda: (3, 4)),
+        memory_limits=lambda: AA.MemoryLimitProbe(
+            cgroup_version=2,
+            cgroup_limit_path="/sys/fs/cgroup/memory.max",
+            cgroup_raw_limit=str(2 * gib),
+            cgroup_limit_bytes=2 * gib,
+            rlimit_as_soft_bytes=None,
+            rlimit_as_hard_bytes=None,
+        ),
+        network_interfaces=lambda: (
+            AA.NetworkInterfaceProbe(1, "lo", AA.LOOPBACK_ARPHRD_TYPE),
+        ),
+        accelerator_devices=lambda: (),
+    )
+    return AA.attest_arena_runtime(probes)
+
+
+def test_benchmark_report_binds_strict_passing_arena_attestation(monkeypatch):
+    attestation = _arena_attestation()
+    monkeypatch.setattr(B.AA, "attest_arena_runtime", lambda: attestation)
+    source = {"passed": True, "marker": "unchanged"}
+
+    report = B._attach_arena_attestation(source)
+
+    assert source == {"passed": True, "marker": "unchanged"}
+    assert report["passed"] is True
+    assert report["arena_attestation"] == attestation.to_dict()
+    assert (
+        AA.ArenaRuntimeAttestation.from_dict(report["arena_attestation"])
+        == attestation
+    )
+
+
+def test_benchmark_report_fails_closed_on_runtime_or_benchmark_failure(monkeypatch):
+    failed_runtime = _arena_attestation(passed=False)
+    passing_runtime = _arena_attestation()
+    monkeypatch.setattr(B.AA, "attest_arena_runtime", lambda: failed_runtime)
+    assert B._attach_arena_attestation({"passed": True})["passed"] is False
+
+    monkeypatch.setattr(B.AA, "attest_arena_runtime", lambda: passing_runtime)
+    assert B._attach_arena_attestation({"passed": False})["passed"] is False
+
+
+@pytest.mark.parametrize("mutation", ("derived-pass", "extra-field"))
+def test_benchmark_rejects_tampered_attestation_before_embedding(
+    monkeypatch, mutation
+):
+    document = _arena_attestation().to_dict()
+    if mutation == "derived-pass":
+        document["network"]["passed"] = False
+    else:
+        document["memory"]["unexpected"] = True
+    monkeypatch.setattr(
+        B.AA,
+        "attest_arena_runtime",
+        lambda: SimpleNamespace(to_dict=lambda: document),
+    )
+
+    with pytest.raises(AA.ArenaAttestationError):
+        B._attach_arena_attestation({"passed": True})
 
 
 def _frame(types, owners, armies):

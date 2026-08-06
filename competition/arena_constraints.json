@@ -1,0 +1,23 @@
+{
+  "format": "generals-bots.arena-constraints",
+  "version": 1,
+  "source": "https://www.generals.bot/docs",
+  "verified_at": "2026-08-05T22:57:56Z",
+  "first_reply_deadline_ms": 10000,
+  "later_reply_deadline_ms": 150,
+  "fault_limit": 50,
+  "archive_limit_bytes": 52428800,
+  "unpacked_limit_bytes": 536870912,
+  "file_limit": 10000,
+  "memory_limit_bytes": 2147483648,
+  "dedicated_cpu_cores": 1,
+  "minimum_board_side": 18,
+  "maximum_board_side": 21,
+  "turn_limit": 1200,
+  "compiler": "g++ 12.2",
+  "cpp_standard": "C++17/20",
+  "cpu_only": true,
+  "offline": true,
+  "run_sh_required": true,
+  "build_sh_optional": true
+}

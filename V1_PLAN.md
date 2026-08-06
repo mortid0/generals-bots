@@ -34,7 +34,7 @@ exported.
 | 9 | Deathtouch curriculum/tactics | 6 | in progress; implementation gates pass, gameplay gate pending |
 | 10 | Opponent population/promotion | 6–9 | in progress; implementation/CPU gates pass, archive/gameplay gate pending |
 | 11 | Export and C++ target | 1–3, 9 | in progress; implementation/local gates pass, trained/arena-image gates pending |
-| 12 | Held-out evaluation/submission | 10–11 | not started |
+| 12 | Held-out evaluation/submission | 10–11 | in progress; implementation/local gates pass, trained/evaluation/arena gates pending |
 
 Run each stage as a separate bounded task. A stage may inspect later-stage
 interfaces but should not implement them. At completion, record the commands,
@@ -1293,6 +1293,27 @@ held-out gameplay report exists in this worktree, so policy competence and the
 resolver-versus-policy-only performance gate are not claimed. Stage 9 remains
 in progress at that gameplay exit gate.
 
+#### Operational amendment — 2026-08-05
+
+The Stage 7, 8, and 9 training entry points are strict siblings: their driver
+requires an exact checkpoint curriculum stage, and the curriculum factory is
+used only when creating a new session. Sequentially invoking those siblings
+therefore neither transfers weights nor upgrades curriculum metadata. V1
+production training now starts through `scripts/stage9_bootstrap_train.py`.
+That direct Stage 9 wrapper composes the build and deathtouch reservoirs with
+the canonical Stage 7 opening schedule: base assignment probability 0.90
+through 20 million environment steps, decay to zero over the following 60
+million, and PBRS 1.0 to 0.10. Its resume-lineage validator accepts only that
+exact integrated curriculum and rejects mature Stage 9 or Stage 7/8 metadata.
+Both phases explicitly bind the cosine learning-rate decay horizon to the full
+100-million-step budget.
+Operators retain an opening-phase checkpoint from the integrated run, then
+resume the same Stage 9 lineage to the final target; the early checkpoint is
+the Stage 7 retention reference, while the final checkpoint also satisfies
+the Stage 8 build-config and Stage 9 deathtouch-config evaluator boundaries.
+The mature zero-opening `stage9_train.py` remains available for explicit
+standalone use.
+
 ---
 
 ## Stage 10 — Opponent population, hard-state mining, and promotion
@@ -1637,8 +1658,78 @@ V1 is ready to submit when:
 - all correctness and parity suites pass from a clean environment;
 - the C++ target builds and completes stress matches without protocol errors;
 - p99 end-to-end latency has a documented safety margin;
-- paired-seat held-out evaluation beats the selected minimum baseline suite;
+- paired-seat held-out evaluation beats every bundled baseline plus at least
+  one selected latest/protected checkpoint;
 - the exact artifact to upload is frozen and checksummed.
+
+### Implementation record — 2026-08-05
+
+Stage 12 now has strict, versioned contracts for explicit held-out board
+manifests, raw training/curriculum/hard-mining/model-selection seed evidence,
+opponent categories, paired JAX/C++ game records, exact coverage, baseline
+gates, and board-clustered confidence intervals. The shipping eight-way policy
+and its no-build, no-tactical, and no-ensemble ablations run through the same
+wire-only deployment path. The full JAX runner hashes every input and can merge
+an authenticated, substantial paired-seat C++ subprocess envelope whose
+candidate was rebuilt from the production allowlist in a clean temporary tree.
+The final envelope reconstructs raw seed-domain evidence against the
+checkpoint's immutable training seed and binds each selected C++ checkpoint
+opponent to the same JAX actor export and clean-built executable/source
+implementation. A separate non-parity C++ section now launches the bundled
+C++, Python, and Rust expander agents through their real stdin/stdout boundary
+on every held-out board in both seats. It hashes their source and runtime
+members and gates only exact coverage, protocol, legality, latency, clean EOF,
+and no-forfeit behavior; it does not require a synthetic matching JAX outcome.
+
+The selected minimum-baseline suite is now distinct from the complete opponent
+report. Final-policy eligibility requires exactly the five machine-known
+bundled/scripted rows, every one selected, and at least one latest/protected
+checkpoint in that suite. The JAX catalog bijection binds those five rows to
+the shared scripted-opponent catalog exactly once. Bundled
+rows require a 95% clustered-bootstrap lower bound strictly above zero (or a
+stricter configured margin), while latest/protected checkpoints use a `-0.05`
+floor; exploiter and hard opponents remain report-only. JAX and
+checkpoint-backed C++ rows carry one aggregate hash of their ordered
+joint-action trace. Detailed per-turn digests are streamed to authenticated
+fresh, non-overwriting sidecars and scanned once only after aggregate hashes
+differ. Packed temporary storage preserves a first-divergent-turn diagnostic without
+inflating or repeatedly rebuilding the final report. Exact action agreement replaces terminal score/turn equality as
+the cross-runtime gate; terminal outcomes remain reported. Bootstrap
+resampling is vectorized and cached without changing the specified SplitMix64
+stream. The JAX loop selects
+candidate versus opponent on the Python-static seat-orientation axis, avoiding
+the doubled network work of a vmapped traced conditional, and Stage 10 plus
+both Stage 12 runners now import one shared fixed-board generator.
+
+The rehearsal path deterministically packages only the intended C++ sources
+and explicit actor export, safely reinspects and extracts the zip, rebuilds it,
+checks permissions, relative execution, size/file limits, exactly-one reply
+behavior, and clean EOF, then binds evaluation, Stage 11 benchmark, fresh arena
+constraints, checkpoint/export/source/compiler provenance, and archive hashes
+into one strictly reconstructed report. Live one-core, 2 GiB,
+offline/CPU-only runtime attestations are required for C++ evaluation and
+benchmark evidence; the full correctness suite is forced through the requested
+compiler, and all evaluated, benchmarked, and rehearsed built-agent hashes must
+agree. `make test-stage12` exercises these local contracts and the
+same tests are included in `make test-focused`; the operational workflow and
+open evidence are recorded in `docs/stage12.md`.
+
+No trained champion checkpoint, trained export, or real held-out results exist
+in this worktree. Exact g++ 12.2 and arena-image resource evidence, a clean
+full-suite run in that image, retained trained-artifact full-game stress and
+latency results, and the frozen upload checksum are also unrecorded. Therefore
+the implementation/local gates pass, but the Stage 12 evaluation, trained
+artifact, arena, and final V1 readiness gates remain open.
+
+Two evidence meanings remain deliberately operational because the current
+training artifacts do not encode exhaustive producer histories: the
+curriculum/hard-mining/model-selection seed lists must be audited against the
+retained logs, and latest/protected/exploiter/hard checkpoint labels must be
+frozen against the retained Stage 10 archive/promotion evidence. Stage 12 binds
+those supplied seeds, files, actors, sources, and binaries exactly; it cannot
+infer an omitted historical seed or a mislabeled role from the checkpoint
+bytes alone. V1 readiness therefore also requires retaining and reviewing that
+operator audit evidence.
 
 ## Post-v1 priorities
 

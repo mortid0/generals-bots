@@ -16,8 +16,10 @@ generation, parity audit, and process startup are reported separately.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import stat
 import statistics
 import subprocess
 import sys
@@ -34,7 +36,9 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from competition import arena_attestation as AA  # noqa: E402
 from competition import protocol  # noqa: E402
+from competition import submission_rehearsal as SR  # noqa: E402
 from competition.submission_fidelity import (  # noqa: E402
     HarnessConfig,
     SubmissionHarness,
@@ -573,17 +577,51 @@ def benchmark_mode(
     }
 
 
-def _compiler_version() -> str:
-    try:
-        result = subprocess.run(
-            ["g++", "--version"],
-            check=True,
-            capture_output=True,
-            text=True,
+def _submission_content(run_sh: Path, weights: Path) -> dict[str, object]:
+    """Hash the exact normalized files that Stage 12 will place in the ZIP."""
+
+    members = []
+    for name in SR.PRODUCTION_ALLOWLIST:
+        path = weights if name == "weights.bin" else run_sh.parent / name
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"submission member is not a regular file: {path}")
+        mode = 0o755 if name in SR.SCRIPT_MEMBERS else 0o644
+        members.append(
+            SR.MemberRecord(
+                path=f"{SR.SUBMISSION_ROOT}/{name}",
+                nbytes=info.st_size,
+                sha256=SR.file_sha256(path),
+                mode=mode,
+            ).content_dict()
         )
-    except (OSError, subprocess.CalledProcessError):
-        return "unavailable"
-    return result.stdout.splitlines()[0]
+    payload = json.dumps(
+        members,
+        allow_nan=False,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return {
+        "content_manifest_sha256": hashlib.sha256(payload).hexdigest(),
+        "members": members,
+    }
+
+
+def _attach_arena_attestation(report: dict[str, object]) -> dict[str, object]:
+    """Bind strict current-runtime evidence into one benchmark report."""
+
+    if type(report.get("passed")) is not bool:
+        raise ValueError("benchmark report must carry a boolean passed value")
+    observed = AA.attest_arena_runtime()
+    # Round-trip through the strict serialized schema before retaining any
+    # evidence. This recomputes requirements and every nested pass bit.
+    validated = AA.ArenaRuntimeAttestation.from_dict(observed.to_dict())
+    document = validated.to_dict()
+    bound = dict(report)
+    bound["arena_attestation"] = document
+    bound["passed"] = report["passed"] and validated.passed
+    return bound
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -608,6 +646,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-build", action="store_true", help="do not invoke sibling build.sh"
     )
+    parser.add_argument(
+        "--compiler",
+        default=os.environ.get("CXX", "g++"),
+        help="C++ compiler executable used for the recorded clean build",
+    )
     return parser
 
 
@@ -622,11 +665,39 @@ def main(argv=None) -> int:
         else run_sh.parent / "weights.bin"
     )
     exported = AE.load_actor_export(weights)
+    compiler = SR.compiler_provenance(
+        args.compiler, required_substring="12.2"
+    )
+    build_compiler = compiler.resolved_path or args.compiler
     build = run_sh.parent / "build.sh"
-    if not args.skip_build and build.is_file():
-        subprocess.run(["bash", str(build)], cwd=build.parent, check=True)
-        subprocess.run(["bash", str(build), "parity"], cwd=build.parent, check=True)
+    build_performed = not args.skip_build and build.is_file()
+    if build_performed:
+        build_environment = os.environ.copy()
+        build_environment["CXX"] = build_compiler
+        subprocess.run(
+            ["bash", str(build)],
+            cwd=build.parent,
+            env=build_environment,
+            check=True,
+        )
+        subprocess.run(
+            ["bash", str(build), "parity"],
+            cwd=build.parent,
+            env=build_environment,
+            check=True,
+        )
     parity = run_sh.parent / "parity"
+    submission_content = _submission_content(run_sh, weights)
+    built_artifacts = {
+        "agent": {
+            "path": str(run_sh.parent / "agent"),
+            "sha256": SR.file_sha256(run_sh.parent / "agent"),
+        },
+        "parity": {
+            "path": str(parity),
+            "sha256": SR.file_sha256(parity),
+        },
+    }
 
     started = time.monotonic()
     workload = recorded_workload(
@@ -688,22 +759,40 @@ def main(argv=None) -> int:
                 min_tactical_overrides=1,
             )
         )
-    report = {
-        "format": "generals-bots.stage11-benchmark",
-        "format_version": 2,
-        "agent": str(run_sh),
-        "compiler": _compiler_version(),
-        "cpu_core": args.cpu_core,
-        "dimensions": [args.height, args.width],
-        "frames": len(workload),
-        "coverage_frames": len(tactical_workload),
-        "weights": {"path": str(weights), "sha256": exported.sha256},
-        "seed": args.seed,
-        "workload_generation_s": generation_s,
-        "modes": modes,
-        "coverage_modes": tactical_modes,
-        "passed": all(mode["passed"] for mode in (*modes, *tactical_modes)),
-    }
+    report = _attach_arena_attestation(
+        {
+            "format": "generals-bots.stage11-benchmark",
+            "format_version": 3,
+            "agent": run_sh.name,
+            "compiler": compiler.to_dict(),
+            "build_performed": build_performed,
+            "cpu_core": args.cpu_core,
+            "dimensions": [args.height, args.width],
+            "frames": len(workload),
+            "coverage_frames": len(tactical_workload),
+            "weights": {"path": str(weights), "sha256": exported.sha256},
+            "submission_content": submission_content,
+            "built_artifacts": built_artifacts,
+            "seed": args.seed,
+            "workload_generation_s": generation_s,
+            "modes": modes,
+            "coverage_modes": tactical_modes,
+            "passed": all(mode["passed"] for mode in (*modes, *tactical_modes)),
+        }
+    )
+    if _submission_content(run_sh, weights) != submission_content:
+        raise RuntimeError("submission content changed during benchmark")
+    if any(
+        SR.file_sha256(Path(artifact["path"])) != artifact["sha256"]
+        for artifact in built_artifacts.values()
+    ):
+        raise RuntimeError("built benchmark artifact changed during benchmark")
+    if (
+        compiler.resolved_path is not None
+        and compiler.executable_sha256 is not None
+        and SR.file_sha256(compiler.resolved_path) != compiler.executable_sha256
+    ):
+        raise RuntimeError("compiler executable changed during benchmark")
     print(json.dumps(report, allow_nan=False, separators=(",", ":"), sort_keys=True))
     return 0 if report["passed"] else 1
 
