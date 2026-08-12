@@ -1,0 +1,207 @@
+{
+  "checkpoint": {
+    "actor_tree_sha256": "e3f990876ef52f73850c3b0ac110c2ec639e021e1055ecb39395ad27c74c5b31",
+    "file_sha256": "e9dcb3fc1b422c1543e12d91259bcb2b6c9910c384e4a89a8896d23ef500ab37",
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/run_whole512_a9/checkpoints/accepted-final.npz"
+  },
+  "format": "generals-bots.atlas-negative-finetune-lineage",
+  "metrics": {
+    "file_sha256": "63ed071593bec6002c58b8d1480b14990090cabf02ec6624e5ff3c284e7243e1",
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/run_whole512_a9/metrics/final.json"
+  },
+  "negative_manifest": {
+    "file_sha256": "58984d390948bc0f79fba3bd8650eeb606c33083fa759e6fc53fd66c2c7a1782",
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/labels/train_exact_tactical_v1.json",
+    "payload_sha256": "5778cf9363a9f7eef1a30d0723e85523f1ceff5e746a9fabbcc682a5dcf3f375",
+    "record_set_sha256": "2fcb0a60505f08c6f0fcdef001de62d17b4a8af531ccce49b7ce664409d7f6f6"
+  },
+  "negative_partition": {
+    "assignment_sha256": "f2c038e0d15ac81269f96ee2f1fa50f1364a1642dd53adb41d27a6a7f282415c",
+    "fit_records": 6550,
+    "fit_states": 410,
+    "holdout_records": 1624,
+    "holdout_states": 102,
+    "outcome_transition_records": {
+      "CONTINUE->WIN": 7430,
+      "LOSS->CONTINUE": 744
+    },
+    "semantic_records": {
+      "loss_avoidance": 744,
+      "win_preservation": 7430
+    }
+  },
+  "package": {
+    "archive": {
+      "actor": {
+        "metadata": {
+          "action_abi_version": 1,
+          "action_types": 3,
+          "board_size": 21,
+          "channel_abi_version": 1,
+          "deployment_tactical_adapter_version": 1,
+          "format_version": 1,
+          "head_summaries": 8,
+          "header_nbytes": 120,
+          "input_planes": 31,
+          "input_scalars": 16,
+          "memory_abi_version": 1,
+          "move_channels": 8,
+          "parameter_count": 308396,
+          "residual_blocks": 6,
+          "scalar_abi_version": 1,
+          "scalar_embed": 32,
+          "scalar_hidden": 64,
+          "tactical_version": 1,
+          "tensor_count": 56,
+          "tensor_section_nbytes": 1236004,
+          "trunk_channels": 48,
+          "type_hidden": 64,
+          "weight_abi_version": 1,
+          "wire_abi_version": 1
+        },
+        "sha256": "08a8402f6dd86e41ea883dc87ca854a9eff764e2b4f705f0dfadd60424609829"
+      },
+      "actor_source": {
+        "actor_export_sha256": "08a8402f6dd86e41ea883dc87ca854a9eff764e2b4f705f0dfadd60424609829",
+        "environment_steps": null,
+        "fixture_seed": null,
+        "kind": "unverified",
+        "source_path": null,
+        "source_sha256": null,
+        "trained_eligible": false,
+        "update_step": null
+      },
+      "archive_nbytes": 1171475,
+      "archive_path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/run_whole512_a9/submission/atlas-negative-candidate.zip",
+      "archive_sha256": "46af0bf715d54be8b4ce4820539e26ea11c3f0311c1d36e6eb627e012c6cea59",
+      "content_manifest_sha256": "f4b53ce036f069b02115c95d4461254ad8124c884324f55ffdcdf9cd8e6ccdf7",
+      "file_count": 10,
+      "members": [
+        {
+          "compressed_nbytes": 315,
+          "mode": "0755",
+          "nbytes": 455,
+          "path": "my_bot_cpp/build.sh",
+          "sha256": "99ff356ccd8b3a317681231dc4e738ad3b30977f49cb85e62656fb20ad9ee043"
+        },
+        {
+          "compressed_nbytes": 93,
+          "mode": "0755",
+          "nbytes": 103,
+          "path": "my_bot_cpp/run.sh",
+          "sha256": "fde7e6f572d750f727bd9712af4397f6900d5675d9099981b2ee32437a2f168e"
+        },
+        {
+          "compressed_nbytes": 1506,
+          "mode": "0644",
+          "nbytes": 4741,
+          "path": "my_bot_cpp/main.cpp",
+          "sha256": "3c3941d41d1a649875719c26b0fa2d3af77f465314bb13ca12dcd10b9ce6c49f"
+        },
+        {
+          "compressed_nbytes": 3643,
+          "mode": "0644",
+          "nbytes": 13714,
+          "path": "my_bot_cpp/agent.hpp",
+          "sha256": "e11eb7604b92d7461df8c5659ecf68be9956e63f132857c172af1b703bcac7ee"
+        },
+        {
+          "compressed_nbytes": 1091,
+          "mode": "0644",
+          "nbytes": 3668,
+          "path": "my_bot_cpp/memory.hpp",
+          "sha256": "c41ab14142ac0afae6ef2789db70da10606aa7cb911b66bc111423e5f6d308b5"
+        },
+        {
+          "compressed_nbytes": 3262,
+          "mode": "0644",
+          "nbytes": 15523,
+          "path": "my_bot_cpp/features.hpp",
+          "sha256": "2047977b4294e5afd0e50cef3f684114a719d0471616ad9542368e8c1081120e"
+        },
+        {
+          "compressed_nbytes": 7685,
+          "mode": "0644",
+          "nbytes": 35445,
+          "path": "my_bot_cpp/model.hpp",
+          "sha256": "fbdb44db03e7c6335e16ecff5937cb183c7ac8a3ac4b706d649efe9033290747"
+        },
+        {
+          "compressed_nbytes": 3776,
+          "mode": "0644",
+          "nbytes": 16265,
+          "path": "my_bot_cpp/tactical.hpp",
+          "sha256": "351fa35b99b98600ea7b05ef386fe0ede43d0dccf5714e63eade505e8c1b8e57"
+        },
+        {
+          "compressed_nbytes": 1844,
+          "mode": "0644",
+          "nbytes": 5633,
+          "path": "my_bot_cpp/sha256.hpp",
+          "sha256": "33aa5b9e8a5492bf409dacea573daa4da1d4f6049c5d0fe5c55300150ff79cde"
+        },
+        {
+          "compressed_nbytes": 1147068,
+          "mode": "0644",
+          "nbytes": 1236156,
+          "path": "my_bot_cpp/weights.bin",
+          "sha256": "b57c5852e30e00f93f58b62706ce1382627f00f08b002a7f4f52097f69a01621"
+        }
+      ],
+      "root": "my_bot_cpp",
+      "trained_eligible": false,
+      "unpacked_nbytes": 1331703
+    },
+    "local_rehearsal": {
+      "build": {
+        "agent_executable": true,
+        "agent_regular": true,
+        "agent_sha256": "840d6440e73172833399d21182464fe8fa3bde3f928cb302b6dbe3897410dbd1",
+        "command": [
+          "./build.sh"
+        ],
+        "elapsed_s": 5.256147491993033,
+        "passed": true,
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      "compiler": {
+        "arena_gxx_12_2": false,
+        "command": "g++",
+        "executable_sha256": "1353e9bdd29a7295c7226bf6c63abccce056d8cac31f112e5cdbecc3f28c2769",
+        "matches_required": null,
+        "required_substring": null,
+        "resolved_path": "/usr/bin/x86_64-linux-gnu-g++-13",
+        "version": "x86_64-linux-gnu-g++-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+        "version_sha256": "39553616934606f58b27c04bed0cdbbe5b00c92c831a9aaadebd7ceda61d1334"
+      },
+      "eof_smoke": {
+        "clean_exit": true,
+        "elapsed_s": 0.021387269996921532,
+        "exact_empty_stdout": true,
+        "passed": true,
+        "returncode": 0,
+        "stderr": "",
+        "stdout": ""
+      },
+      "final_gate_eligible": false,
+      "passed": true
+    },
+    "weights": {
+      "actor_export_sha256": "08a8402f6dd86e41ea883dc87ca854a9eff764e2b4f705f0dfadd60424609829",
+      "file_sha256": "b57c5852e30e00f93f58b62706ce1382627f00f08b002a7f4f52097f69a01621",
+      "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/run_whole512_a9/submission/weights.bin"
+    }
+  },
+  "parent_checkpoint": {
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/full_bc/a0_seed0_lr1e-4_6ep_20260811_a2/checkpoints/epoch-005-q4.npz",
+    "sha256": "e3ba0b754a63b0020cf6558f141e80254de0ae7375a184a3bde168f4d4266a7b"
+  },
+  "payload_sha256": "25de75ced04b1f500c28917191e0b6eea678dd56a3f4ae09f5e08d7fbbd6f452",
+  "run": {
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/run_whole512_a9/run.json",
+    "payload_sha256": "6bb6c3368c564fc7bb084af9a56be4db496a899b9603db1af5cb1b77f533eaae"
+  },
+  "version": 1
+}

@@ -1,0 +1,123 @@
+{
+  "config": {
+    "admission": "train-schema-actor-eligible-exact-one-ply-gap",
+    "architecture": {
+      "channels": 48,
+      "dilations": [
+        1,
+        2,
+        4,
+        1,
+        2,
+        4
+      ],
+      "initialization_version": 2,
+      "name": "a0",
+      "pool_blocks": [
+        1,
+        3,
+        5
+      ],
+      "residual_blocks": 6,
+      "weight_abi_version": 1
+    },
+    "augment_d4_train_only": true,
+    "fine_tune": {
+      "augmentation_seed": 20260814,
+      "bad_set_weight": 4.0,
+      "batch_size": 512,
+      "confidence_cap": 0.5,
+      "final_learning_rate": 2.5e-07,
+      "frozen_reference_weight": 0.0,
+      "holdout_fraction": 0.2,
+      "holdout_seed": 20260812,
+      "label_smoothing": 0.01,
+      "learning_rate": 1e-06,
+      "max_development_agreement_drop": 0.01,
+      "max_development_nll_relative_increase": 0.01,
+      "max_grad_norm": 1.0,
+      "max_holdout_bad_mass_increase": 0.0,
+      "max_phase_nll_relative_increase": 0.03,
+      "min_fit_bad_mass_reduction": 0.0,
+      "negative_batch_size": 102,
+      "negative_loss_cap": 4.0,
+      "negative_sampler_seed": 20260815,
+      "pairwise_margin": 0.5,
+      "pairwise_weight": 0.0,
+      "rehearsal_samples": 65536,
+      "sampler_seed": 20260813,
+      "weight_decay": 0.0001
+    },
+    "format": "generals-bots.atlas-negative-finetune-config",
+    "kl_samples": 4096,
+    "max_batches": 32,
+    "max_evaluation_samples": 4096,
+    "rehearsal_cache": {
+      "file_sha256": "ff2113c59082a6a00fd16ada02963f1f2ec12eb95696363a768955e17b3dee07",
+      "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_a1/cache_full/rehearsal_65536_dev4096_kl4096.npz",
+      "payload_sha256": "1a56e4c42d483c0910b6d32389e7a3b5a0510f8afb59273accb9804b19312e0e"
+    },
+    "version": 1
+  },
+  "config_sha256": "234c3974f1ce18cffa5ac88ce71221f4f8d7a2e86e03e6ab16612f8c06f85971",
+  "format": "generals-bots.atlas-negative-finetune-run",
+  "negative_manifest": {
+    "file_sha256": "58984d390948bc0f79fba3bd8650eeb606c33083fa759e6fc53fd66c2c7a1782",
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/negative_supervision/a0_e005_exact_tactical_cpu512_a1/labels/train_exact_tactical_v1.json",
+    "payload_sha256": "5778cf9363a9f7eef1a30d0723e85523f1ceff5e746a9fabbcc682a5dcf3f375",
+    "record_set_sha256": "2fcb0a60505f08c6f0fcdef001de62d17b4a8af531ccce49b7ce664409d7f6f6"
+  },
+  "negative_partition": {
+    "assignment_sha256": "f2c038e0d15ac81269f96ee2f1fa50f1364a1642dd53adb41d27a6a7f282415c",
+    "fit_records": 6550,
+    "fit_states": 410,
+    "holdout_records": 1624,
+    "holdout_states": 102,
+    "outcome_transition_records": {
+      "CONTINUE->WIN": 7430,
+      "LOSS->CONTINUE": 744
+    },
+    "semantic_records": {
+      "loss_avoidance": 744,
+      "win_preservation": 7430
+    }
+  },
+  "parent_checkpoint": {
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/full_bc/a0_seed0_lr1e-4_6ep_20260811_a2/checkpoints/epoch-005-q4.npz",
+    "sha256": "e3ba0b754a63b0020cf6558f141e80254de0ae7375a184a3bde168f4d4266a7b"
+  },
+  "payload_sha256": "6bb6c3368c564fc7bb084af9a56be4db496a899b9603db1af5cb1b77f533eaae",
+  "plan_sha256": "5a72900e5a7dc6ee10cc1b0bf916b28c0d7178606e84ff4745f265ba5aeec5b4",
+  "source_files": {
+    "scripts/atlas_negative_mine.py": "40ad9f173a1dec43a3307c5f2b479dec792f038f684b75bd5847de4ffcdcbee1",
+    "scripts/atlas_negative_train.py": "0d28bd7a5675ca57c702df22abc1c72b03f4e893f4ab76dcb25431bd35f6377e",
+    "scripts/atlas_rehearsal_cache.py": "3a74afd427c199eefbd6a8ac8f377bc26d3f575d3928098c33beec07c808bd4c",
+    "training/atlas_bc.py": "216e61e3df0f07cbb0cf5a9fdf99db3d20cdbbc81415ec3eb6bf1263cc07c1ef",
+    "training/atlas_bc_training.py": "18c93af9c5029718beaabb88abe6e6a5748c2154bf6428eedda4cdd0fd9570a1",
+    "training/atlas_negative_finetune.py": "49668e73456ea54a3f1c463616934419ec300dff5155012be73526f9a3a79ac8",
+    "training/atlas_negative_labels.py": "5b725616278069279703c6c288956affabe89d630c5124be25bc8496616ed007",
+    "training/atlas_negative_loss.py": "1e97f6f9bd911dfc912d065d0b488087d11ef205f9c7664db3e76457b43ed7ae",
+    "training/atlas_negative_pipeline.py": "3a0cd1e81af7b2f5ddf2963d119c7d4bfaec1e33dccadf7aa03a4497794e6653",
+    "training/atlas_negative_tactical.py": "8723aad3262e521021cc94cb1be38a998c985d9033b6f2da18c14e06a50a3738",
+    "training/atlas_negative_training.py": "ab70d0ef69e75a31801cb5ad0e5ddf35da952a5d3b5268db34323438deb037d2",
+    "training/atlas_network.py": "8a19ffb6da05f545171ed5605711331b04eb5a5b2c40481532f5561ea5d32091",
+    "training/atlas_rehearsal_cache.py": "ff7899e800f52877cbaf8ceea42c1f4e52d26a2f410ff27bd54902e12bbf2cc1",
+    "training/bc_corpus.py": "97b2f02b059ecf159b7171d70f4b283cc589e65b7c6bcafef0ba84533762d119",
+    "training/features.py": "b3d26873ab2ad104394ad0d7448cc7bb6b91a009dfe1d41e869f16e05bcffa4f",
+    "training/memory.py": "ebf1f844b9ec940d57758adc4f9197acc39a26927440657d35210ba7492a3c41",
+    "training/policy.py": "ab9320d7aee2139c8f14ea73f3f1e4da60c50bc59ea47410b3d973277782268f",
+    "training/symmetry.py": "d206cdabe978533b6732eaa4b0b5b76a26c743820d136fbe247103d700bd1a9a",
+    "training/wire.py": "f162a03451a0a07d474e9a523df10aef7094ba496f597b6690306f75f3aa94d1"
+  },
+  "source_identity": {
+    "commit": "0c8f9fd16023928eaa4d42dcfb8cb8d80b9773fc",
+    "relevant_patch_sha256": "02b0bbc5de384521cb56ebff39f9d95b7a65e1f0149848a46f45aa85c48a883d",
+    "relevant_sources_dirty": true
+  },
+  "split_manifest": {
+    "file_sha256": "045733b7d0cd550c4b0fa09334604c4663de7e04cd120cc1be20e0915b58705c",
+    "path": "/home/alex/generals-bots/artifacts/atlas/foundation_20260810/manifests/bc_split_v1.json",
+    "payload_sha256": "4621c5fd78c753ee2b500d5b43fdd57f5abe02eef302521106f20746c7a4b9b3"
+  },
+  "version": 1
+}

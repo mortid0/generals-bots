@@ -177,3 +177,8 @@ competition/agents/*/target/
 # local research artifacts
 figures/
 uv.lock
+
+# Local training corpora and generated run outputs. These are retained on disk
+# for reproducibility, but are not source-controlled.
+/artifacts/
+/data/
