@@ -1,7 +1,6 @@
-# JAX-compatible agents
-from .agent import Agent
-from .random_agent import RandomAgent
-from .expander_agent import ExpanderAgent
-from .hunter_agent import HunterAgent
+"""Minimal test/data-generation agents retained for LG-45."""
 
-__all__ = ["Agent", "RandomAgent", "ExpanderAgent", "HunterAgent"]
+from generals.agents.agent import Agent
+from generals.agents.random_agent import RandomAgent
+
+__all__ = ["Agent", "RandomAgent"]

@@ -89,6 +89,10 @@ def test_paired_subprocess_games_use_same_board_both_seats_and_clean_eof(tmp_pat
     assert all(not result.terminal for result in results)
     assert all(result.dimension == (18, 19) for result in results)
     assert all(result.clean_eof == (True, True) for result in results)
+    assert all(all(value is not None and value > 0 for value in result.peak_rss_bytes) for result in results)
+    assert all(
+        result.rss_measurement_errors == (None, None) for result in results
+    )
     assert all(
         result.action_digests
         == (joint_action_sha256(((1, 0, 0, 0, 0),) * 2),)

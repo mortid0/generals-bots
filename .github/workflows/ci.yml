@@ -1,4 +1,4 @@
-name: tests
+name: lg45-tests
 
 on:
   push:
@@ -7,16 +7,12 @@ on:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    env:
-      # headless CI: pygame (GUI extra) must never try to open a display
-      SDL_VIDEODRIVER: dummy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - name: Install engine + test deps
-        run: |
-          pip install -e .
-          pip install pytest
-      - run: pytest -q
+          python-version: "3.12"
+      - name: Install project and tests
+        run: pip install -e ".[dev]"
+      - name: Test retained core and LG-45 contracts
+        run: pytest -q

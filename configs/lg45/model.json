@@ -1,0 +1,72 @@
+{
+  "format": "generals-bots.lg45-model",
+  "version": 2,
+  "name": "lg-45",
+  "actor_input": {
+    "board_size": 21,
+    "base_and_coordinate_planes": 33,
+    "own_army_delta_planes": 12,
+    "last_observed_enemy_delta_planes": 12,
+    "spatial_delta_ring_turns": 1200,
+    "recent_delta_lags": [0, 1, 2, 3],
+    "aggregate_delta_windows_half_open": [
+      [4, 8],
+      [8, 16],
+      [16, 32],
+      [32, 64],
+      [64, 128],
+      [128, 256],
+      [256, 512],
+      [512, 1200]
+    ],
+    "aggregate_delta_reduction": "signed-sum-then-signed-log",
+    "total_planes": 57,
+    "scoreboard_window": 1200,
+    "scoreboard_players": ["own", "opponent"],
+    "scoreboard_metrics": ["army", "land"],
+    "scoreboard_history_tokens": 2,
+    "scoreboard_grouping": [
+      "army:own-then-opponent",
+      "land:own-then-opponent"
+    ],
+    "scoreboard_padding": "chronological-zero-left",
+    "scoreboard_encoder": {
+      "input": 2400,
+      "hidden": 192,
+      "output": 512,
+      "activation": "silu"
+    }
+  },
+  "local": {
+    "width": 192,
+    "expansion": 384,
+    "kernel": 5,
+    "encoder_blocks": 4,
+    "decoder_blocks": 3,
+    "patch_size": 3
+  },
+  "global": {
+    "width": 512,
+    "heads": 8,
+    "ffn": 1792,
+    "blocks": 11,
+    "tokens": 57,
+    "normalization": "rmsnorm",
+    "activation": "swiglu",
+    "position": "2d-rope-plus-factorized-relative-bias"
+  },
+  "policy": {
+    "action_types": ["move", "build", "pass"],
+    "move": "relational-source-destination-direction-split",
+    "build": "per-cell",
+    "value_bins": 128
+  },
+  "checkpoint_global_blocks": 11,
+  "one_full_parameter_tree": true,
+  "training_active_depths": [3, 7, 11],
+  "deployment_exits": [7, 9, 11],
+  "deployed_parameter_count": 45933583,
+  "worst_case_macs_per_reply": 3326498112,
+  "weight_storage": "symmetric-int8-per-output-channel",
+  "training_compute": "bf16"
+}

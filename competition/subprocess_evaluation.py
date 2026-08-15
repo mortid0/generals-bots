@@ -95,6 +95,8 @@ class ProcessGameResult:
     clean_eof: tuple[bool, bool]
     reply_ms: tuple[float, ...]
     action_digests: tuple[str, ...] = ()
+    peak_rss_bytes: tuple[int | None, int | None] = (None, None)
+    rss_measurement_errors: tuple[str | None, str | None] = (None, None)
 
     @property
     def action_trace_sha256(self) -> str:
@@ -165,6 +167,8 @@ class ProcessGameResult:
             "forfeited": list(self.forfeited),
             "forfeit_kinds": list(self.forfeit_kinds),
             "clean_eof": list(self.clean_eof),
+            "peak_rss_bytes": list(self.peak_rss_bytes),
+            "rss_measurement_errors": list(self.rss_measurement_errors),
             "latency": self.latency_summary(),
             "candidate_latency": self.latency_summary(candidate_only=True),
             "action_trace_contract": ACTION_TRACE_CONTRACT,
@@ -344,6 +348,14 @@ def play_subprocess_game(
         ),
         reply_ms=tuple(reply_ms),
         action_digests=tuple(action_digests),
+        peak_rss_bytes=(
+            harnesses[0].peak_rss_bytes,
+            harnesses[1].peak_rss_bytes,
+        ),
+        rss_measurement_errors=(
+            harnesses[0].rss_measurement_error,
+            harnesses[1].rss_measurement_error,
+        ),
     )
 
 

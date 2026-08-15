@@ -31,6 +31,8 @@ _ACTION_RE = re.compile(
     rb"[ \t\r]*([+-]?[0-9]+)[ \t]+([+-]?[0-9]+)[ \t]+"
     rb"([+-]?[0-9]+)[ \t]+([+-]?[0-9]+)[ \t]+([+-]?[0-9]+)[ \t\r]*"
 )
+_VMHWM_RE = re.compile(rb"^VmHWM:[ \t]+([0-9]+)[ \t]+kB[ \t]*$", re.MULTILINE)
+_MAX_PROC_STATUS_BYTES = 1 << 20
 
 
 class FaultKind(str, enum.Enum):
@@ -284,6 +286,12 @@ class SubmissionHarness:
         self.shutdown_forced = False
         self.exit_code: int | None = None
         self.trailing_stdout = False
+        # Linux accounts the resident-set high-water mark in the process
+        # itself. Retain it before shutdown so callers can bind resource
+        # evidence to the exact subprocess that answered the wire protocol.
+        # ``None`` is deliberately distinguishable from a measured zero.
+        self.peak_rss_bytes: int | None = None
+        self.rss_measurement_error: str | None = None
         self._stale_debt = 0
         self._unsolicited_pending = False
         self._pending_input = bytearray()
@@ -320,6 +328,7 @@ class SubmissionHarness:
         handshake_deadline = time.monotonic() + self.config.first_deadline_s
         if self._flush_input(handshake_deadline) is not _WriteKind.COMPLETE:
             self._set_forfeit(ForfeitKind.CRASH)
+        self._sample_peak_rss()
 
     def __enter__(self) -> SubmissionHarness:
         return self
@@ -330,6 +339,37 @@ class SubmissionHarness:
     def _set_forfeit(self, kind: ForfeitKind) -> None:
         self.forfeited = True
         self.forfeit = kind
+
+    def _sample_peak_rss(self) -> None:
+        """Sample the kernel-maintained VmHWM counter for this exact child.
+
+        VmHWM is cumulative over the process lifetime, so a successful sample
+        immediately before orderly shutdown captures the true peak without a
+        lossy polling thread. Failures remain explicit and are never replaced
+        by an estimate.
+        """
+
+        status = Path(f"/proc/{self.process.pid}/status")
+        try:
+            payload = status.read_bytes()
+            if len(payload) > _MAX_PROC_STATUS_BYTES:
+                raise ValueError("/proc status exceeds the bounded read limit")
+            matches = _VMHWM_RE.findall(payload)
+            if len(matches) != 1:
+                raise ValueError("/proc status does not contain exactly one VmHWM")
+            kibibytes = int(matches[0], 10)
+            measured = kibibytes * 1024
+            if measured < 0:
+                raise ValueError("VmHWM is negative")
+        except (OSError, ValueError) as error:
+            if self.peak_rss_bytes is None:
+                detail = str(error).strip()
+                self.rss_measurement_error = type(error).__name__ + (
+                    f": {detail}" if detail else ""
+                )
+            return
+        self.peak_rss_bytes = max(self.peak_rss_bytes or 0, measured)
+        self.rss_measurement_error = None
 
     @property
     def stale_replies_due(self) -> int:
@@ -526,6 +566,7 @@ class SubmissionHarness:
         if self._closed:
             return
         self._closed = True
+        self._sample_peak_rss()
         if self.process.stdin is not None:
             try:
                 self.process.stdin.close()

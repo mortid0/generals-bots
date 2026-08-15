@@ -1,0 +1,141 @@
+{
+  "adapter_mac_delta": 1070592,
+  "adapter_parameter_delta": 100612,
+  "architecture_scope": {
+    "absolute_coordinate_input_planes": true,
+    "adaptive_content_replaces_constant_only_behavior": true,
+    "base_topology": "frozen-patch49",
+    "exact_d4_equivariant": false,
+    "ordinary_local_convolution": true,
+    "policy_value_tokens_preserved": true
+  },
+  "base_mac_count": 3326498112,
+  "base_parameter_count": 45933583,
+  "comparison_class": "cheap-diagnostic-not-matched-finalist",
+  "deployed_parameter_count": 46034195,
+  "diagnostics": [
+    "mass",
+    "mass_fraction",
+    "spatial_entropy",
+    "normalized_spatial_entropy",
+    "centroids",
+    "pairwise_assignment_cosine",
+    "max_pairwise_assignment_cosine",
+    "mean_cell_assignment_entropy",
+    "low_mass"
+  ],
+  "format": "generals-bots.lg45-adaptive-role-model",
+  "name": "lg-45-patch49-adaptive-roles-r4",
+  "operator": {
+    "assignment": "active-masked-softmax-over-four-fixed-role-ids",
+    "empty_canvas": "zero-adaptive-content",
+    "from_scratch_layer_scale": 0.02,
+    "inactive_noise_invariance": "post-encoder-role-adapter-boundary",
+    "partial_v2_layer_scale": 0.0,
+    "pool": "mass-normalized-weighted-mean",
+    "projection": "shared-aligned-192-to-512",
+    "role_token": "existing-role-identity-plus-scaled-adaptive-content",
+    "source": "all-441-post-encoder-local-cells"
+  },
+  "semantic_sha256": "692d426b08ebafd19a93e4edfd49aabc2eaa11eef704569049806cb019f43e69",
+  "spec": {
+    "base": {
+      "action_types": 3,
+      "aggregate_history_windows": [
+        [
+          4,
+          8
+        ],
+        [
+          8,
+          16
+        ],
+        [
+          16,
+          32
+        ],
+        [
+          32,
+          64
+        ],
+        [
+          64,
+          128
+        ],
+        [
+          128,
+          256
+        ],
+        [
+          256,
+          512
+        ],
+        [
+          512,
+          1200
+        ]
+      ],
+      "attention_heads": 8,
+      "belief_tokens": 4,
+      "board_size": 21,
+      "build_hidden": 64,
+      "direction_width": 32,
+      "edge_hidden": 128,
+      "global_blocks": 11,
+      "global_ffn": 1792,
+      "history_features_per_token": 2,
+      "history_hidden": 192,
+      "history_series": 2,
+      "history_size": 12,
+      "history_window": 1200,
+      "input_planes": 57,
+      "local_decoder_blocks": 3,
+      "local_encoder_blocks": 4,
+      "local_expansion": 384,
+      "local_kernel": 5,
+      "local_width": 192,
+      "model_width": 512,
+      "patch_size": 3,
+      "recent_history_planes": 4,
+      "spatial_history_turns": 1200,
+      "type_hidden": 256,
+      "value_bins": 128
+    },
+    "base_mac_count": 3326498112,
+    "base_parameter_count": 45933583,
+    "base_weight_abi_version": 2,
+    "collapse_mass_fraction": 0.02,
+    "format": "generals-bots.lg45-adaptive-role",
+    "mac_count": 3327568704,
+    "parameter_count": 46034195,
+    "patch_tokens": 49,
+    "role_layer_scale_init": 0.02,
+    "role_mac_count": 1070592,
+    "role_parameter_count": 100612,
+    "role_tokens": 4,
+    "tokens": 57,
+    "weight_abi_version": 3
+  },
+  "status": "python-only-diagnostic-no-native-export",
+  "token_indices": {
+    "adaptive_roles": [
+      53,
+      54,
+      55,
+      56
+    ],
+    "history": [
+      49,
+      50
+    ],
+    "patch": [
+      0,
+      48
+    ],
+    "policy": 51,
+    "value": 52
+  },
+  "version": 3,
+  "weight_abi_version": 3,
+  "worst_case_macs_per_reply": 3327568704
+}
